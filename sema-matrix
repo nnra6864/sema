@@ -1,15 +1,16 @@
 #!/usr/bin/python3 -I
-"""sema-matrix: post a message to the alerts room on a Matrix homeserver.
+"""sema-matrix: send a message to the Matrix alerts room
 
-    sema-matrix "text"                     message from arguments
-    some-command | sema-matrix -s "Title"  message from stdin, with a bold title
-    sema-matrix -m -s "Disk died" ...      also @mention MENTION (rings the phone)
-    sema-matrix --join                     make the bot join the room (run once, after inviting it)
+Examples:
+  sema matrix "text"                       send text
+  some-command | sema matrix -s "Title"    send stdin with a bold title
+  sema matrix -m -s "Disk died" "..."      also ping MENTION (default @room)
+  sema matrix --join                       make the bot join ROOM (once, after inviting it)
 
-Takes `-s subject` like `mail`, so ZED can use it as ZED_EMAIL_PROG. With no -s it uses
-$SMARTD_SUBJECT, so smartd can call it directly (`-M exec`).
+Takes -s like `mail`, so ZED uses it as ZED_EMAIL_PROG. With no -s it uses $SMARTD_SUBJECT, so
+smartd can call it directly (-M exec). Messages from smartd, and ZED faults, always ping.
 
-Settings: /etc/sema/config (KEY="value" lines). Access token: /etc/sema/token (root only).
+Config: /etc/sema/config   Token: /etc/sema/token (root only)
 Standard library only. Also imported as a library by sema-guard and the Alertmanager receiver.
 """
 
@@ -17,6 +18,7 @@ import argparse
 import html
 import json
 import os
+import shlex
 import socket
 import sys
 import time
@@ -159,12 +161,20 @@ def urgent(body):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Post a message to the Matrix alerts room.")
-    p.add_argument("-s", "--subject", default=os.environ.get("SMARTD_SUBJECT", ""))
-    p.add_argument("-m", "--mention", action="store_true", help="@mention MENTION from the config")
+    prog = os.environ.get("SEMA_PROG", "sema-matrix")
+    summary, details = __doc__.split("\n", 1)
+    p = argparse.ArgumentParser(prog=prog, description=(lambda t: t[0].upper() + t[1:] + ".")(summary.split(": ", 1)[1]),
+                                epilog=details.strip(), formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-s", "--subject", default=os.environ.get("SMARTD_SUBJECT", ""), help="bold title")
+    p.add_argument("-m", "--mention", action="store_true", help="ping MENTION (default @room)")
     p.add_argument("--join", action="store_true", help="join the configured room")
-    p.add_argument("text", nargs="*")
+    p.add_argument("text", nargs="*", help="message, read from stdin when omitted")
     args = p.parse_args()
+
+    if not args.join and not args.text and sys.stdin.isatty():
+        p.epilog = None  # nothing to send: short help, never an empty message
+        p.print_help()
+        return
 
     try:
         matrix = Matrix(load_config())
@@ -172,16 +182,16 @@ def main():
             matrix.join()
             print(f"Joined {matrix.room}")
             return
-
-        if args.text:
-            body = " ".join(args.text)
-        elif not sys.stdin.isatty():
-            body = sys.stdin.read().rstrip("\n")
-        else:
-            body = ""
+        body = " ".join(args.text) if args.text else sys.stdin.read().rstrip("\n")
+        if not body and not args.subject:
+            sys.exit(f"{prog}: nothing to send")
         matrix.send(args.subject, body, mention=args.mention or urgent(body))
+        if sys.stdout.isatty():
+            print("Sent.")
+    except PermissionError as e:
+        sys.exit(f"{prog}: can't read {e.filename}, run: sudo {shlex.join(prog.split() + sys.argv[1:])}")
     except (MatrixError, OSError) as e:
-        sys.exit(f"sema-matrix: {e}")
+        sys.exit(f"{prog}: {e}")
 
 
 if __name__ == "__main__":

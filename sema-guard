@@ -1,34 +1,25 @@
 #!/usr/bin/python3 -I
-"""sema-guard: approve SSH logins from Matrix.
+"""sema-guard: approve SSH logins from Matrix
 
-When someone logs in over SSH (password or key), the login is held before any shell starts. The bot
-posts in the alerts room and @mentions MENTION. Any room member reacts:
+Every SSH login, password or key, is held before a shell starts. The bot posts in the alerts room,
+pings MENTION and offers ✅ and ❌:
 
-  ✅ / 👍  → login continues. user@IP is trusted for GUARD_TRUST_HOURS (-1 = forever), so
-             scp/rsync/reconnects don't ask again.
-  ❌ / 👎  → login refused, IP banned (all traffic, via nftables).
-  no reaction within GUARD_TIMEOUT seconds → same as ❌.
+  ✅  login continues, and that user@IP skips approval for GUARD_TRUST_HOURS (-1 = forever)
+  ❌  login refused, IP banned for GUARD_BAN_HOURS (-1 = until lifted)
+      no answer within GUARD_TIMEOUT seconds counts as ❌
 
-Bans last GUARD_BAN_HOURS (-1 = until lifted, the default). Lift one early by tapping ✅ on the
-ban message in Matrix, or with `sema-guard unban IP` on the machine. If Matrix is unreachable, the login is ALLOWED (fail-open, so you can still get in to fix
-tuwunel), and a notice is posted once Matrix is back. Any unexpected error also fails open, so a
-bug here can never lock you out. Console logins never go through this (PAM sshd stack only).
+Lift a ban by tapping ✅ on the ban message, or with `sema guard unban IP`.
+If Matrix is unreachable, or anything unexpected goes wrong, the login is allowed and you're told
+afterwards, so it can never lock you out. Console logins never go through it.
 
-    sema-guard pam           called by pam_exec in /etc/pam.d/sshd (account stage)
-    sema-guard watch         timer, every minute: unbans from Matrix reactions, delayed notices, nft sync
-    sema-guard list          show bans and trusted logins
-    sema-guard unban IP      lift a ban
-    sema-guard ban IP        ban by hand
-
-Config: /etc/sema/config (ROOM, MENTION, GUARD_TIMEOUT=90, GUARD_TRUST_HOURS=12,
-GUARD_BAN_HOURS=-1).
-State: /var/lib/sema/guard/state.json
+Config: /etc/sema/config   State: /var/lib/sema/guard/state.json
 """
 
 import fcntl
 import ipaddress
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -323,40 +314,74 @@ def cmd_list():
     return 0
 
 
+def cmd_unban(ip):
+    if unban(ip) is None:
+        print(f"{ip} wasn't banned.")
+        return 1
+    try:
+        mx, _ = matrix()
+        mx.send("", f"🔓 {ip} unbanned from the console.")
+    except (mn.MatrixError, OSError):
+        pass
+    print(f"Unbanned {ip}.")
+    return 0
+
+
+def cmd_ban(ip):
+    if not can_ban(ip):
+        print(f"Refusing to ban {ip} (invalid, loopback or this machine).")
+        return 1
+    mx, cfg = matrix()
+    ban(mx, ip, "banned by hand from the console", float(cfg.get("GUARD_BAN_HOURS", -1)))
+    print(f"Banned {ip}.")
+    return 0
+
+
+COMMANDS = """\
+commands:
+  list       show bans and trusted logins
+  unban IP   lift a ban
+  ban IP     ban an IP by hand
+  pam        run by PAM on every SSH login, not by hand
+  watch      run by the timer every minute, not by hand"""
+
+
 def main():
-    args = sys.argv[1:]
-    cmd = args[0] if args else ""
-    if cmd == "pam":
+    import argparse
+    prog = os.environ.get("SEMA_PROG", "sema-guard")
+    summary, details = __doc__.split("\n", 1)
+    if sys.argv[1:] in ([], ["-h"], ["--help"], ["help"]):
+        print(f"usage: {prog} <command> [args]\n\n{summary.split(': ', 1)[1][0].upper()}{summary.split(': ', 1)[1][1:]}.\n\n{COMMANDS}\n")
+        if sys.argv[1:]:
+            print(details.strip())
+        else:
+            print(f"Run '{prog} --help' for details.")
+        return 0
+
+    p = argparse.ArgumentParser(prog=prog, add_help=False)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    sub.add_parser("unban").add_argument("ip")
+    sub.add_parser("ban").add_argument("ip")
+    sub.add_parser("pam")
+    sub.add_parser("watch")
+    args = p.parse_args()
+
+    if args.cmd == "pam":
         try:
             return cmd_pam()
         except Exception as e:  # noqa: BLE001 - fail open on any bug
             print(f"sema-guard: internal error, allowing login: {e}", file=sys.stderr)
             return 0
-    if cmd == "watch":
+    if os.geteuid() != 0 and "SEMA_GUARD_STATE" not in os.environ:
+        sys.exit(f"{prog}: needs root, run: sudo {shlex.join(prog.split() + sys.argv[1:])}")
+    if args.cmd == "watch":
         return cmd_watch()
-    if cmd == "list":
+    if args.cmd == "list":
         return cmd_list()
-    if cmd == "unban" and len(args) == 2:
-        if unban(args[1]) is None:
-            print(f"{args[1]} wasn't banned.")
-            return 1
-        try:
-            mx, _ = matrix()
-            mx.send("", f"🔓 {args[1]} unbanned from the console.")
-        except (mn.MatrixError, OSError):
-            pass
-        print(f"Unbanned {args[1]}.")
-        return 0
-    if cmd == "ban" and len(args) == 2:
-        if not can_ban(args[1]):
-            print(f"Refusing to ban {args[1]} (invalid, loopback or this machine).")
-            return 1
-        mx, cfg = matrix()
-        ban(mx, args[1], "banned by hand from the console", float(cfg.get("GUARD_BAN_HOURS", -1)))
-        print(f"Banned {args[1]}.")
-        return 0
-    print(__doc__)
-    return 2
+    if args.cmd == "unban":
+        return cmd_unban(args.ip)
+    return cmd_ban(args.ip)
 
 
 if __name__ == "__main__":

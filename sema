@@ -5,21 +5,28 @@ here=$(dirname "$(readlink -f "$0")")
 
 tools() {
     for f in "$here"/sema-*; do
-        [ -x "$f" ] && echo "  ${f##*/sema-}"
+        [ -x "$f" ] || continue
+        # One-line description: the tool's docstring/comment line "sema-<tool>: what it does"
+        desc=$(sed -n '2,3{s/^\("""\|# \)sema-[a-z]*: //p}' "$f" | head -n1)
+        printf '  %-8s %s\n' "${f##*/sema-}" "$desc"
     done
 }
 
 case "${1:-}" in
     "" | -h | --help | help)
-        echo "Usage: sema <tool> [args]   (same as sema-<tool> [args])"
+        echo "usage: sema <tool> [args]"
         echo
-        echo "Tools:"
+        echo "Signals from this machine to Matrix. Each tool also runs as sema-<tool>."
+        echo
+        echo "tools:"
         tools
+        echo
+        echo "Run 'sema <tool>' for its commands, 'sema <tool> --help' for details."
         exit 0
         ;;
 esac
 
 tool=$1
 shift
-[ -x "$here/sema-$tool" ] || { echo "sema: unknown tool '$tool'. Tools:" >&2; tools >&2; exit 2; }
-exec "$here/sema-$tool" "$@"
+[ -x "$here/sema-$tool" ] || { echo "sema: unknown tool '$tool'" >&2; tools >&2; exit 2; }
+SEMA_PROG="sema $tool" exec "$here/sema-$tool" "$@"

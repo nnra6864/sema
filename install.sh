@@ -34,6 +34,7 @@ rm -f "$UNITS/smart-textfile.service" "$UNITS/smart-textfile.timer" \
       "$UNITS/matrix-notify-failure@.service" "$UNITS/service.d/10-matrix-onfailure.conf" \
       "$BIN/matrix-notify" "$BIN/smart-textfile"
 rm -rf "$UNITS/matrix-notify-failure@.service.d"
+systemctl daemon-reload  # forget the removed units before anything is restarted
 
 if [ -d /var/lib/ssh-guard ] && [ ! -e /var/lib/sema/guard ]; then
     install -d -m700 /var/lib/sema

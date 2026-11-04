@@ -1,12 +1,12 @@
 #!/usr/bin/python3 -I
-"""sema-smart: write SMART disk health as Prometheus metrics for node_exporter's textfile collector.
+"""sema-smart: check drive health and export it for Prometheus
 
-Runs as root from sema-smart.timer (smartctl needs root). Writes
-/var/lib/node_exporter/textfile/smart.prom, which the rootless node_exporter reads
-through its /host mount. Disks in standby are skipped, not woken up.
+Reads every drive's SMART data, prints a short summary, and writes the numbers to
+/var/lib/node_exporter/textfile/smart.prom for node_exporter. Sleeping drives are skipped, not woken.
+sema-smart.timer runs it every 10 minutes (quietly). Needs root, because smartctl does.
 
 Metrics (labels: device, model, serial):
-  smart_health_passed             1 = drive's own health check passes, 0 = drive predicts failure
+  smart_health_passed             1 = the drive's own health check passes, 0 = it predicts failure
   smart_temperature_celsius
   smart_reallocated_sectors       ATA attribute 5
   smart_pending_sectors           ATA attribute 197
@@ -16,13 +16,16 @@ Metrics (labels: device, model, serial):
   smart_last_run_timestamp_seconds
 """
 
+import argparse
 import json
 import os
+import shlex
 import subprocess
+import sys
 import time
 
-OUT_DIR = "/var/lib/node_exporter/textfile"
-OUT = os.path.join(OUT_DIR, "smart.prom")
+OUT = os.environ.get("SEMA_SMART_OUT", "/var/lib/node_exporter/textfile/smart.prom")
+OUT_DIR = os.path.dirname(OUT)
 ATA_ATTRS = {5: "smart_reallocated_sectors", 197: "smart_pending_sectors", 198: "smart_offline_uncorrectable"}
 
 
@@ -37,11 +40,20 @@ def esc(v):
 
 
 def main():
-    lines = []
+    prog = os.environ.get("SEMA_PROG", "sema-smart")
+    summary, details = __doc__.split("\n", 1)
+    p = argparse.ArgumentParser(prog=prog, description=(lambda t: t[0].upper() + t[1:] + ".")(summary.split(": ", 1)[1]),
+                                epilog=details.strip(), formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.parse_args()
+    if os.geteuid() != 0 and "SEMA_SMART_OUT" not in os.environ:
+        sys.exit(f"{prog}: needs root (smartctl), run: sudo {shlex.join(prog.split() + sys.argv[1:])}")
+
+    lines, report = [], []
     for dev in smartctl("--scan").get("devices", []):
         name = dev["name"]
         d = smartctl("-a", "-n", "standby", name)
         if d.get("smartctl", {}).get("exit_status", 0) & 0b11 and not d.get("smart_status"):
+            report.append((name, "", "asleep, skipped", ""))
             continue  # in standby or not readable: skip rather than wake it
         labels = (f'device="{esc(name)}",model="{esc(d.get("model_name", "unknown"))}",'
                   f'serial="{esc(d.get("serial_number", "unknown"))}"')
@@ -61,6 +73,12 @@ def main():
         if nvme:
             metric("smart_nvme_media_errors", nvme.get("media_errors"))
 
+        passed = d.get("smart_status", {}).get("passed")
+        temp = d.get("temperature", {}).get("current")
+        report.append((name, d.get("model_name", "unknown"),
+                       "OK" if passed else ("FAILING" if passed is False else "unknown"),
+                       f"{temp}°C" if temp is not None else ""))
+
     lines.append(f"smart_last_run_timestamp_seconds {int(time.time())}")
     os.makedirs(OUT_DIR, exist_ok=True)
     tmp = OUT + ".tmp"
@@ -68,6 +86,12 @@ def main():
         f.write("\n".join(lines) + "\n")
     os.chmod(tmp, 0o644)
     os.replace(tmp, OUT)  # atomic, so node_exporter never reads a half-written file
+
+    if sys.stdout.isatty():
+        w = max((len(r[1]) for r in report), default=0)
+        for name, model, health, temp in report:
+            print(f"{name:<10} {model:<{w}}  {health:<8} {temp}")
+        print(f"Metrics written to {OUT}")
 
 
 if __name__ == "__main__":
