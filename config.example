@@ -16,13 +16,13 @@ MENTION="@room"
 #   zed             ZFS events: faults, degraded pools, data errors, scrub results
 #   smartd          drive failure warnings and scheduled self-tests
 #   onfailure       a message whenever any system service fails
-#   smart-textfile  SMART metrics for Prometheus (node_exporter textfile collector)
-#   ssh-guard       Matrix approval for SSH logins (still needs the PAM line, see README)
-MODULES="zed smartd onfailure smart-textfile ssh-guard"
+#   smart           SMART metrics for Prometheus (sema-smart, node_exporter textfile collector)
+#   guard           Matrix approval for SSH logins (sema-guard, still needs the PAM line, see README)
+MODULES="zed smartd onfailure smart guard"
 
-# ssh-guard: seconds to answer (sshd itself gives up after LoginGraceTime, 2 min by default)
-SSH_GUARD_TIMEOUT=90
-# ssh-guard: hours an approved user@IP skips approval, -1 = forever
-SSH_GUARD_TRUST_HOURS=12
-# ssh-guard: hours a denied IP stays banned, -1 = until lifted
-SSH_GUARD_BAN_HOURS=-1
+# sema-guard: seconds to answer (sshd itself gives up after LoginGraceTime, 2 min by default)
+GUARD_TIMEOUT=90
+# sema-guard: hours an approved user@IP skips approval, -1 = forever
+GUARD_TRUST_HOURS=12
+# sema-guard: hours a denied IP stays banned, -1 = until lifted
+GUARD_BAN_HOURS=-1

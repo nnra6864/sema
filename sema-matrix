@@ -1,16 +1,16 @@
 #!/usr/bin/python3 -I
-"""matrix-notify: post a message to the alerts room on a Matrix homeserver.
+"""sema-matrix: post a message to the alerts room on a Matrix homeserver.
 
-    matrix-notify "text"                     message from arguments
-    some-command | matrix-notify -s "Title"  message from stdin, with a bold title
-    matrix-notify -m -s "Disk died" ...      also @mention MENTION (rings the phone)
-    matrix-notify --join                     make the bot join the room (run once, after inviting it)
+    sema-matrix "text"                     message from arguments
+    some-command | sema-matrix -s "Title"  message from stdin, with a bold title
+    sema-matrix -m -s "Disk died" ...      also @mention MENTION (rings the phone)
+    sema-matrix --join                     make the bot join the room (run once, after inviting it)
 
 Takes `-s subject` like `mail`, so ZED can use it as ZED_EMAIL_PROG. With no -s it uses
 $SMARTD_SUBJECT, so smartd can call it directly (`-M exec`).
 
 Settings: /etc/sema/config (KEY="value" lines). Access token: /etc/sema/token (root only).
-Standard library only. Also imported as a library by ssh-guard and the Alertmanager receiver.
+Standard library only. Also imported as a library by sema-guard and the Alertmanager receiver.
 """
 
 import argparse
@@ -181,7 +181,7 @@ def main():
             body = ""
         matrix.send(args.subject, body, mention=args.mention or urgent(body))
     except (MatrixError, OSError) as e:
-        sys.exit(f"matrix-notify: {e}")
+        sys.exit(f"sema-matrix: {e}")
 
 
 if __name__ == "__main__":

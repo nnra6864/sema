@@ -1,28 +1,28 @@
 #!/usr/bin/python3 -I
-"""ssh-guard: approve SSH logins from Matrix.
+"""sema-guard: approve SSH logins from Matrix.
 
 When someone logs in over SSH (password or key), the login is held before any shell starts. The bot
 posts in the alerts room and @mentions MENTION. Any room member reacts:
 
-  ✅ / 👍  → login continues. user@IP is trusted for SSH_GUARD_TRUST_HOURS (-1 = forever), so
+  ✅ / 👍  → login continues. user@IP is trusted for GUARD_TRUST_HOURS (-1 = forever), so
              scp/rsync/reconnects don't ask again.
   ❌ / 👎  → login refused, IP banned (all traffic, via nftables).
-  no reaction within SSH_GUARD_TIMEOUT seconds → same as ❌.
+  no reaction within GUARD_TIMEOUT seconds → same as ❌.
 
-Bans last SSH_GUARD_BAN_HOURS (-1 = until lifted, the default). Lift one early by tapping ✅ on the
-ban message in Matrix, or with `ssh-guard unban IP` on the machine. If Matrix is unreachable, the login is ALLOWED (fail-open, so you can still get in to fix
+Bans last GUARD_BAN_HOURS (-1 = until lifted, the default). Lift one early by tapping ✅ on the
+ban message in Matrix, or with `sema-guard unban IP` on the machine. If Matrix is unreachable, the login is ALLOWED (fail-open, so you can still get in to fix
 tuwunel), and a notice is posted once Matrix is back. Any unexpected error also fails open, so a
 bug here can never lock you out. Console logins never go through this (PAM sshd stack only).
 
-    ssh-guard pam           called by pam_exec in /etc/pam.d/sshd (account stage)
-    ssh-guard watch         timer, every minute: unbans from Matrix reactions, delayed notices, nft sync
-    ssh-guard list          show bans and trusted logins
-    ssh-guard unban IP      lift a ban
-    ssh-guard ban IP        ban by hand
+    sema-guard pam           called by pam_exec in /etc/pam.d/sshd (account stage)
+    sema-guard watch         timer, every minute: unbans from Matrix reactions, delayed notices, nft sync
+    sema-guard list          show bans and trusted logins
+    sema-guard unban IP      lift a ban
+    sema-guard ban IP        ban by hand
 
-Config: /etc/sema/config (ROOM, MENTION, SSH_GUARD_TIMEOUT=90, SSH_GUARD_TRUST_HOURS=12,
-SSH_GUARD_BAN_HOURS=-1).
-State: /var/lib/ssh-guard/state.json
+Config: /etc/sema/config (ROOM, MENTION, GUARD_TIMEOUT=90, GUARD_TRUST_HOURS=12,
+GUARD_BAN_HOURS=-1).
+State: /var/lib/sema/guard/state.json
 """
 
 import fcntl
@@ -36,17 +36,17 @@ from contextlib import contextmanager
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
-NOTIFY_PATH = os.environ.get("MATRIX_NOTIFY", "/usr/local/bin/matrix-notify")
-STATE_DIR = os.environ.get("SSH_GUARD_STATE", "/var/lib/ssh-guard")
+NOTIFY_PATH = os.environ.get("SEMA_MATRIX", "/usr/local/bin/sema-matrix")
+STATE_DIR = os.environ.get("SEMA_GUARD_STATE", "/var/lib/sema/guard")
 STATE = os.path.join(STATE_DIR, "state.json")
-NFT = os.environ.get("SSH_GUARD_NFT", "/usr/bin/nft")
+NFT = os.environ.get("SEMA_GUARD_NFT", "/usr/bin/nft")
 ALLOW = {"✅", "✔", "👍", "☑"}
 DENY = {"❌", "👎", "🚫", "⛔", "✖"}
 
 
 def load_notify():
     sys.dont_write_bytecode = True  # don't leave __pycache__ in /usr/local/bin
-    spec = spec_from_loader("matrix_notify", SourceFileLoader("matrix_notify", NOTIFY_PATH))
+    spec = spec_from_loader("sema_matrix", SourceFileLoader("sema_matrix", NOTIFY_PATH))
     mod = module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -109,9 +109,9 @@ def sync_nft(bans):
     v6 = [ip for ip in bans if ipaddress.ip_address(ip).version == 6]
     elems = lambda ips: f"elements = {{ {', '.join(ips)} }}" if ips else ""
     script = f"""
-table inet ssh_guard
-delete table inet ssh_guard
-table inet ssh_guard {{
+table inet sema_guard
+delete table inet sema_guard
+table inet sema_guard {{
     set banned4 {{ type ipv4_addr; {elems(v4)} }}
     set banned6 {{ type ipv6_addr; {elems(v6)} }}
     chain input {{
@@ -188,9 +188,9 @@ def cmd_pam():
         return 0  # local / no remote host: nothing to guard
 
     mx, cfg = matrix()
-    timeout = int(cfg.get("SSH_GUARD_TIMEOUT", 90))
-    trust_hours = float(cfg.get("SSH_GUARD_TRUST_HOURS", 12))
-    ban_hours = float(cfg.get("SSH_GUARD_BAN_HOURS", -1))
+    timeout = int(cfg.get("GUARD_TIMEOUT", 90))
+    trust_hours = float(cfg.get("GUARD_TRUST_HOURS", 12))
+    ban_hours = float(cfg.get("GUARD_BAN_HOURS", -1))
     who = f"{user}@{ip}"
     name = device_name(ip)
     where = f"{ip} ({name})" if name else ip
@@ -216,17 +216,17 @@ def cmd_pam():
             mx.react(event, key)
     except mn.MatrixError as e:
         # Fail open: never lock anyone out because Matrix is down
-        say("ssh-guard: Matrix is unreachable, login allowed. The owner will be notified.")
+        say("sema-guard: Matrix is unreachable, login allowed. The owner will be notified.")
         with state() as st:
             st["notices"].append(f"SSH login by {user} from {where} at {time.strftime('%F %T')} was allowed "
                                  f"WITHOUT approval because Matrix was unreachable ({e}).")
         return 0
 
-    say(f"ssh-guard: approval requested in Matrix, waiting up to {timeout}s…")
+    say(f"sema-guard: approval requested in Matrix, waiting up to {timeout}s…")
     try:
         verdict, by = wait_for_reaction(mx, event, me, timeout)
     except mn.MatrixError as e:
-        say("ssh-guard: lost contact with Matrix, login allowed. The owner will be notified.")
+        say("sema-guard: lost contact with Matrix, login allowed. The owner will be notified.")
         with state() as st:
             st["notices"].append(f"SSH login by {user} from {where} at {time.strftime('%F %T')} was allowed "
                                  f"because Matrix stopped responding during approval ({e}).")
@@ -236,15 +236,15 @@ def cmd_pam():
         with state() as st:
             st["trusted"][who] = expiry(trust_hours)
         mx.send("", f"✅ Approved by {by}. {user}@{ip} trusted {for_how_long(trust_hours)}.", reply_to=event)
-        say("ssh-guard: approved.")
+        say("sema-guard: approved.")
         return 0
 
     reason = f"denied by {by}" if verdict == "deny" else f"no approval within {timeout}s"
-    say("ssh-guard: login denied.")
+    say("sema-guard: login denied.")
     try:
         ban(mx, ip, f"SSH login as {user} from {where}: {reason}", ban_hours, reply_to=event)
     except Exception as e:  # noqa: BLE001 - a failed ban must still deny the login
-        print(f"ssh-guard: ban failed: {e}", file=sys.stderr)
+        print(f"sema-guard: ban failed: {e}", file=sys.stderr)
     return 1
 
 
@@ -254,7 +254,7 @@ def ban(mx, ip, reason, hours, reply_to=None):
         sync_nft(st["bans"])
     try:
         event = mx.send("⛔ IP banned", f"{ip} banned {for_how_long(hours)}\n{reason}\n\nTap ✅ to unban "
-                        f"(or run `sudo ssh-guard unban {ip}` on the machine).", mention=True, reply_to=reply_to)
+                        f"(or run `sudo sema-guard unban {ip}` on the machine).", mention=True, reply_to=reply_to)
         mx.react(event, "✅")
         with state() as st:
             if ip in st["bans"]:
@@ -262,7 +262,7 @@ def ban(mx, ip, reason, hours, reply_to=None):
     except mn.MatrixError as e:
         with state() as st:
             st["notices"].append(f"Banned {ip}: {reason} (couldn't post at the time: {e}). "
-                                 f"Unban on the machine with `sudo ssh-guard unban {ip}`.")
+                                 f"Unban on the machine with `sudo sema-guard unban {ip}`.")
 
 
 def unban(ip):
@@ -288,7 +288,7 @@ def cmd_watch():
         mx, _ = matrix()
         me = mx.whoami()
     except mn.MatrixError as e:
-        print(f"ssh-guard: Matrix unreachable, will retry: {e}", file=sys.stderr)
+        print(f"sema-guard: Matrix unreachable, will retry: {e}", file=sys.stderr)
         return 0  # bans are already enforced above; notices and unbans wait for Matrix
 
     for ip in expired:
@@ -330,7 +330,7 @@ def main():
         try:
             return cmd_pam()
         except Exception as e:  # noqa: BLE001 - fail open on any bug
-            print(f"ssh-guard: internal error, allowing login: {e}", file=sys.stderr)
+            print(f"sema-guard: internal error, allowing login: {e}", file=sys.stderr)
             return 0
     if cmd == "watch":
         return cmd_watch()
@@ -352,7 +352,7 @@ def main():
             print(f"Refusing to ban {args[1]} (invalid, loopback or this machine).")
             return 1
         mx, cfg = matrix()
-        ban(mx, args[1], "banned by hand from the console", float(cfg.get("SSH_GUARD_BAN_HOURS", -1)))
+        ban(mx, args[1], "banned by hand from the console", float(cfg.get("GUARD_BAN_HOURS", -1)))
         print(f"Banned {args[1]}.")
         return 0
     print(__doc__)

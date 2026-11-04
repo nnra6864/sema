@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
-"""smart-textfile: write SMART disk health as Prometheus metrics for node_exporter's textfile collector.
+"""sema-smart: write SMART disk health as Prometheus metrics for node_exporter's textfile collector.
 
-Runs as root from smart-textfile.timer (smartctl needs root). Writes
+Runs as root from sema-smart.timer (smartctl needs root). Writes
 /var/lib/node_exporter/textfile/smart.prom, which the rootless node_exporter reads
 through its /host mount. Disks in standby are skipped, not woken up.
 

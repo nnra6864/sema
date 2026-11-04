@@ -7,20 +7,59 @@ cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "Run with sudo" >&2; exit 1; }
 
 CONFIG=/etc/sema/config
-ALL_MODULES="zed smartd onfailure smart-textfile ssh-guard"
-PAM_LINE='account   required  pam_exec.so stdout quiet /usr/local/bin/ssh-guard pam'
-SMARTD_LINE='DEVICESCAN -a -n standby,q -s (S/../.././02|L/../15/./03) -m <nomailer> -M exec /usr/local/bin/matrix-notify'
+ALL_MODULES="zed smartd onfailure smart guard"
+BIN=/usr/local/bin
+UNITS=/etc/systemd/system
+PAM_LINE="account   required  pam_exec.so stdout quiet $BIN/sema-guard pam"
+SMARTD_LINE="DEVICESCAN -a -n standby,q -s (S/../.././02|L/../15/./03) -m <nomailer> -M exec $BIN/sema-matrix"
 
-# --- core: matrix-notify and the config ---------------------------------------------------------
+# --- migrate from older sema versions -------------------------------------------------------------
+# Old names: matrix-notify, ssh-guard, smart-textfile, /etc/matrix-notify, /var/lib/ssh-guard, SSH_GUARD_*
 
-install -Dm755 matrix-notify /usr/local/bin/matrix-notify
-
-# Migrate from the old location (sema used to keep its config in /etc/matrix-notify)
 if [ -d /etc/matrix-notify ] && [ ! -e /etc/sema ]; then
     mv /etc/matrix-notify /etc/sema
     sed -i 's#/etc/matrix-notify/#/etc/sema/#g' /etc/sema/config
     echo "Moved /etc/matrix-notify to /etc/sema"
 fi
+if [ -f "$CONFIG" ]; then
+    sed -i -e 's/^SSH_GUARD_/GUARD_/' \
+           -e '/^MODULES=/ s/smart-textfile/smart/; /^MODULES=/ s/ssh-guard/guard/' "$CONFIG"
+fi
+
+for timer in smart-textfile.timer ssh-guard-watch.timer; do
+    [ -e "$UNITS/$timer" ] && systemctl disable --now "$timer" || true
+done
+rm -f "$UNITS/smart-textfile.service" "$UNITS/smart-textfile.timer" \
+      "$UNITS/ssh-guard-watch.service" "$UNITS/ssh-guard-watch.timer" \
+      "$UNITS/matrix-notify-failure@.service" "$UNITS/service.d/10-matrix-onfailure.conf" \
+      "$BIN/matrix-notify" "$BIN/smart-textfile"
+rm -rf "$UNITS/matrix-notify-failure@.service.d"
+
+if [ -d /var/lib/ssh-guard ] && [ ! -e /var/lib/sema/guard ]; then
+    install -d -m700 /var/lib/sema
+    mv /var/lib/ssh-guard /var/lib/sema/guard
+fi
+nft delete table inet ssh_guard 2>/dev/null || true  # sema-guard rebuilds its bans as inet sema_guard
+
+# The old PAM line calls $BIN/ssh-guard: keep that name working, removing it would block every SSH login
+if grep -q "$BIN/ssh-guard" /etc/pam.d/sshd; then
+    ln -sf sema-guard "$BIN/ssh-guard"
+    echo "!! /etc/pam.d/sshd still uses the old name. Change ssh-guard to sema-guard there:  sudoedit /etc/pam.d/sshd"
+else
+    rm -f "$BIN/ssh-guard"
+fi
+
+# Retired: matrix-health (replaced by Prometheus + Alertmanager)
+if [ -e "$UNITS/matrix-health.timer" ]; then
+    systemctl disable --now matrix-health.timer || true
+    rm -f "$UNITS/matrix-health.timer" "$UNITS/matrix-health.service" "$BIN/matrix-health"
+    rm -rf /var/lib/matrix-health
+fi
+
+# --- core: sema, sema-matrix and the config ---------------------------------------------------
+
+install -Dm755 sema "$BIN/sema"
+install -Dm755 sema-matrix "$BIN/sema-matrix"
 install -d -m700 /etc/sema
 [ -f "$CONFIG" ] || install -m600 config.example "$CONFIG"
 
@@ -30,9 +69,9 @@ add_setting() { # KEY VALUE COMMENT
 }
 add_setting MENTION '"@room"' 'Who gets pinged on urgent alerts: @room, a user ID, or "" for nobody'
 add_setting MODULES "\"$ALL_MODULES\"" "Active modules: $ALL_MODULES (run install.sh again after changing)"
-add_setting SSH_GUARD_TIMEOUT 90 'ssh-guard: seconds to answer'
-add_setting SSH_GUARD_TRUST_HOURS 12 'ssh-guard: hours an approved user@IP skips approval, -1 = forever'
-add_setting SSH_GUARD_BAN_HOURS -1 'ssh-guard: hours a denied IP stays banned, -1 = until lifted'
+add_setting GUARD_TIMEOUT 90 'guard: seconds to answer'
+add_setting GUARD_TRUST_HOURS 12 'guard: hours an approved user@IP skips approval, -1 = forever'
+add_setting GUARD_BAN_HOURS -1 'guard: hours a denied IP stays banned, -1 = until lifted'
 
 # Read MODULES without executing the config
 MODULES=$(sed -n 's/^MODULES=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' "$CONFIG" | tail -n1)
@@ -41,29 +80,19 @@ for m in $MODULES; do
 done
 want() { case " $MODULES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
-# Retired: matrix-health (replaced by Prometheus + Alertmanager)
-if [ -e /etc/systemd/system/matrix-health.timer ]; then
-    systemctl disable --now matrix-health.timer || true
-    rm -f /etc/systemd/system/matrix-health.timer /etc/systemd/system/matrix-health.service /usr/local/bin/matrix-health
-    rm -rf /var/lib/matrix-health
-fi
-
 # --- zed ------------------------------------------------------------------------------------------
-# ZED sends its "emails" through matrix-notify. The block is appended so it overrides the defaults above it.
+# ZED sends its "emails" through sema-matrix. The block is appended so it overrides the defaults above it.
 
 ZEDRC=/etc/zfs/zed.d/zed.rc
-zed_remove() {
-    # The current block (between markers) and the block from older sema versions
+if [ -f "$ZEDRC" ]; then
+    # Remove the current block (between markers) and the block from older versions
     sed -i -e '/^# >>> sema/,/^# <<< sema/d' \
            -e '/^# Matrix alerts through matrix-notify/,/^ZED_NOTIFY_VERBOSE=1$/d' "$ZEDRC"
-}
-if [ -f "$ZEDRC" ]; then
-    zed_remove
     if want zed; then
-        cat >> "$ZEDRC" <<'EOF'
-# >>> sema: ZFS alerts through matrix-notify (managed by sema/install.sh)
+        cat >> "$ZEDRC" <<EOF
+# >>> sema: ZFS alerts through sema-matrix (managed by sema's install.sh)
 ZED_EMAIL_ADDR="matrix"
-ZED_EMAIL_PROG="/usr/local/bin/matrix-notify"
+ZED_EMAIL_PROG="$BIN/sema-matrix"
 ZED_EMAIL_OPTS="-s '@SUBJECT@'"
 # Also report successful scrubs and resilvers, not just problems
 ZED_NOTIFY_VERBOSE=1
@@ -78,19 +107,17 @@ fi
 # -n standby,q leaves sleeping disks alone.
 
 if [ -f /etc/smartd.conf ]; then
+    # Reset any line sema wrote (old or new name) back to the default, then apply the current one
+    sed -i 's#^DEVICESCAN .*\(matrix-notify\|sema-matrix\).*$#DEVICESCAN#' /etc/smartd.conf
     if want smartd; then
-        if ! grep -q 'matrix-notify' /etc/smartd.conf; then
-            if grep -qx 'DEVICESCAN' /etc/smartd.conf; then
-                cp /etc/smartd.conf /etc/smartd.conf.bak
-                # '#' as the sed delimiter: the line itself contains | and /
-                sed -i "s#^DEVICESCAN\$#$SMARTD_LINE#" /etc/smartd.conf
-            else
-                echo "!! /etc/smartd.conf isn't the default, so it wasn't changed. Add this line yourself:"
-                echo "   $SMARTD_LINE"
-            fi
+        if grep -qx 'DEVICESCAN' /etc/smartd.conf; then
+            [ -e /etc/smartd.conf.bak ] || cp /etc/smartd.conf /etc/smartd.conf.bak
+            # '#' as the sed delimiter: the line itself contains | and /
+            sed -i "s#^DEVICESCAN\$#$SMARTD_LINE#" /etc/smartd.conf
+        else
+            echo "!! /etc/smartd.conf isn't the default, so it wasn't changed. Add this line yourself:"
+            echo "   $SMARTD_LINE"
         fi
-    else
-        sed -i 's#^DEVICESCAN .*matrix-notify.*$#DEVICESCAN#' /etc/smartd.conf
     fi
     systemctl restart smartd
 fi
@@ -98,55 +125,57 @@ fi
 # --- onfailure ------------------------------------------------------------------------------------
 
 if want onfailure; then
-    install -Dm644 systemd/matrix-notify-failure@.service /etc/systemd/system/matrix-notify-failure@.service
-    install -Dm644 systemd/10-matrix-onfailure.conf /etc/systemd/system/service.d/10-matrix-onfailure.conf
-    install -Dm644 systemd/10-no-onfailure.conf /etc/systemd/system/matrix-notify-failure@.service.d/10-no-onfailure.conf
+    install -Dm644 systemd/sema-failure@.service "$UNITS/sema-failure@.service"
+    install -Dm644 systemd/10-sema-onfailure.conf "$UNITS/service.d/10-sema-onfailure.conf"
+    install -Dm644 systemd/10-no-onfailure.conf "$UNITS/sema-failure@.service.d/10-no-onfailure.conf"
 else
-    rm -f /etc/systemd/system/service.d/10-matrix-onfailure.conf /etc/systemd/system/matrix-notify-failure@.service
-    rm -rf /etc/systemd/system/matrix-notify-failure@.service.d
-    rmdir /etc/systemd/system/service.d 2>/dev/null || true
+    rm -f "$UNITS/service.d/10-sema-onfailure.conf" "$UNITS/sema-failure@.service"
+    rm -rf "$UNITS/sema-failure@.service.d"
+    rmdir "$UNITS/service.d" 2>/dev/null || true
 fi
 systemctl daemon-reload
 
-# --- smart-textfile -------------------------------------------------------------------------------
+# --- smart ----------------------------------------------------------------------------------------
 
-if want smart-textfile; then
-    install -Dm755 smart-textfile /usr/local/bin/smart-textfile
+if want smart; then
+    install -Dm755 sema-smart "$BIN/sema-smart"
     install -d -m755 /var/lib/node_exporter/textfile
-    for unit in smart-textfile.service smart-textfile.timer; do
-        install -Dm644 "systemd/$unit" "/etc/systemd/system/$unit"
+    for unit in sema-smart.service sema-smart.timer; do
+        install -Dm644 "systemd/$unit" "$UNITS/$unit"
     done
     systemctl daemon-reload
-    systemctl enable --now smart-textfile.timer
-    systemctl start smart-textfile.service
-elif [ -e /etc/systemd/system/smart-textfile.timer ]; then
-    systemctl disable --now smart-textfile.timer || true
-    rm -f /etc/systemd/system/smart-textfile.timer /etc/systemd/system/smart-textfile.service \
-          /usr/local/bin/smart-textfile /var/lib/node_exporter/textfile/smart.prom
+    systemctl enable --now sema-smart.timer
+    systemctl start sema-smart.service
+elif [ -e "$UNITS/sema-smart.timer" ]; then
+    systemctl disable --now sema-smart.timer || true
+    rm -f "$UNITS/sema-smart.timer" "$UNITS/sema-smart.service" "$BIN/sema-smart" \
+          /var/lib/node_exporter/textfile/smart.prom
     systemctl daemon-reload
 fi
 
-# --- ssh-guard ------------------------------------------------------------------------------------
+# --- guard ----------------------------------------------------------------------------------------
 
 PAM_ENABLED=false
-grep -q 'ssh-guard' /etc/pam.d/sshd && PAM_ENABLED=true
+grep -qE "$BIN/(sema|ssh)-guard" /etc/pam.d/sshd && PAM_ENABLED=true
 
-if want ssh-guard; then
-    install -Dm755 ssh-guard /usr/local/bin/ssh-guard
-    for unit in ssh-guard-watch.service ssh-guard-watch.timer; do
-        install -Dm644 "systemd/$unit" "/etc/systemd/system/$unit"
+if want guard; then
+    install -Dm755 sema-guard "$BIN/sema-guard"
+    for unit in sema-guard-watch.service sema-guard-watch.timer; do
+        install -Dm644 "systemd/$unit" "$UNITS/$unit"
     done
     systemctl daemon-reload
-    systemctl enable --now ssh-guard-watch.timer
+    systemctl enable --now sema-guard-watch.timer
+    systemctl start sema-guard-watch.service  # restore bans right away
 elif $PAM_ENABLED; then
-    # Removing the script while PAM still calls it would block every SSH login
-    echo "!! ssh-guard is not in MODULES but is still enabled in /etc/pam.d/sshd, so it was left installed."
+    # Removing the script while PAM still calls it would block every SSH login, so keep it installed and current
+    install -Dm755 sema-guard "$BIN/sema-guard"
+    echo "!! guard is not in MODULES but is still enabled in /etc/pam.d/sshd, so it was left installed."
     echo "   Remove this line first:  sudoedit /etc/pam.d/sshd"
     echo "   $PAM_LINE"
-elif [ -e /etc/systemd/system/ssh-guard-watch.timer ]; then
-    systemctl disable --now ssh-guard-watch.timer || true
-    rm -f /etc/systemd/system/ssh-guard-watch.timer /etc/systemd/system/ssh-guard-watch.service /usr/local/bin/ssh-guard
-    nft delete table inet ssh_guard 2>/dev/null || true  # lift all bans
+elif [ -e "$UNITS/sema-guard-watch.timer" ]; then
+    systemctl disable --now sema-guard-watch.timer || true
+    rm -f "$UNITS/sema-guard-watch.timer" "$UNITS/sema-guard-watch.service" "$BIN/sema-guard"
+    nft delete table inet sema_guard 2>/dev/null || true  # lift all bans
     systemctl daemon-reload
 fi
 
@@ -160,13 +189,13 @@ done
 echo
 [ -s /etc/sema/token ] || echo "Save the bot token:  sudo install -m600 /dev/stdin /etc/sema/token   (paste, Enter, Ctrl+D)"
 grep -q '^ROOM=""' "$CONFIG" && echo "Set ROOM:            sudoedit $CONFIG"
-echo "Test sending:        sudo matrix-notify -s Test 'hello'"
-echo "Test urgent ping:    sudo matrix-notify -m -s 'Urgent test' 'this should ping'"
+echo "Test sending:        sudo sema matrix -s Test 'hello'"
+echo "Test urgent ping:    sudo sema matrix -m -s 'Urgent test' 'this should ping'"
 
-if want ssh-guard && ! $PAM_ENABLED; then
+if want guard && ! $PAM_ENABLED; then
     cat <<EOF
 
-ssh-guard is installed but not enabled. To enable it:
+guard is installed but not enabled. To enable it:
   1. Keep a root shell open (sudo -i) in case something goes wrong.
   2. sudoedit /etc/pam.d/sshd   and add this line right after "account include system-remote-login":
        $PAM_LINE

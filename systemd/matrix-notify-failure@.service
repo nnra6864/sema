@@ -1,6 +1,0 @@
-[Unit]
-Description=Matrix alert: %i failed
-
-[Service]
-Type=oneshot
-ExecStart=/bin/sh -c 'systemctl status --no-pager --lines=20 "%i" | /usr/local/bin/matrix-notify -s "Service failed: %i"'

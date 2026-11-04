@@ -31,12 +31,12 @@ sudoedit /etc/sema/config
 |-----------------------------|----------------------------------------------------------------|
 | Settings                    | `/etc/sema/config`                                             |
 | Bot access token            | `/etc/sema/token` (root only)                                  |
-| Commands                    | `/usr/local/bin/{matrix-notify,ssh-guard,smart-textfile}`      |
-| Failed service alerts       | `/etc/systemd/system/service.d/10-matrix-onfailure.conf`       |
+| Commands                    | `/usr/local/bin/{sema,sema-matrix,sema-guard,sema-smart}` |
+| Failed service alerts       | `/etc/systemd/system/service.d/10-sema-onfailure.conf`       |
 | ZFS alerts                  | appended to `/etc/zfs/zed.d/zed.rc`                            |
 | Drive alerts and self-tests | `DEVICESCAN` line in `/etc/smartd.conf`                        |
 | SMART metrics               | `/var/lib/node_exporter/textfile/smart.prom`                   |
-| SSH bans                    | nftables table `inet ssh_guard`, state in `/var/lib/ssh-guard` |
+| SSH bans                    | nftables table `inet sema_guard`, state in `/var/lib/sema/guard` |
 
 ## Configuration
 
@@ -48,10 +48,10 @@ After changing `MODULES`, run `sudo sh install.sh` again, removed modules are cl
 | `ROOM`                  |                                                    | Room ID (`!xxxx`) or alias (`#alerts:server`)             |
 | `HOMESERVER`            | `http://127.0.0.1:8008`                            | Matrix homeserver                                         |
 | `MENTION`               | `@room`                                            | Who urgent alerts ping: `@room`, a user ID, or `""`       |
-| `MODULES`               | `zed smartd onfailure smart-textfile ssh-guard`    | Active modules                                            |
-| `SSH_GUARD_TIMEOUT`     | `90`                                               | Seconds to answer an SSH login                            |
-| `SSH_GUARD_TRUST_HOURS` | `12`                                               | Hours an approved user and IP skip approval, `-1` forever |
-| `SSH_GUARD_BAN_HOURS`   | `-1`                                               | Hours a denied IP stays banned, `-1` until lifted         |
+| `MODULES`               | `zed smartd onfailure smart guard`               | Active modules                                            |
+| `GUARD_TIMEOUT`     | `90`                                               | Seconds to answer an SSH login                            |
+| `GUARD_TRUST_HOURS` | `12`                                               | Hours an approved user and IP skip approval, `-1` forever |
+| `GUARD_BAN_HOURS`   | `-1`                                               | Hours a denied IP stays banned, `-1` until lifted         |
 
 `@room` needs the bot to have the power level for room pings, which is 50 (Moderator) by default.
 
@@ -62,39 +62,42 @@ After changing `MODULES`, run `sudo sh install.sh` again, removed modules are cl
 | `zed`            | ZFS: disk faulted, pool degraded, data errors, scrub results          | Unless it's a clean scrub |
 | `smartd`         | A drive reports it's failing, failed self-tests, scheduled self-tests | Always                    |
 | `onfailure`      | Any system service fails                                              | No                        |
-| `smart-textfile` | Drive health numbers for Prometheus                                   | Sends nothing itself      |
-| `ssh-guard`      | SSH login approval and IP bans                                        | Always                    |
+| `smart`          | Drive health numbers for Prometheus (`sema-smart`)                    | Sends nothing itself      |
+| `guard`          | SSH login approval and IP bans (`sema-guard`)                         | Always                    |
 
-Slow problems like disks filling up are handled by Prometheus and Alertmanager in a separate Monitor stack, which reuse `matrix-notify` through `matrix-receiver`.<br>
+Slow problems like disks filling up are handled by Prometheus and Alertmanager in a separate Monitor stack, which reuse `sema-matrix` through `matrix-receiver`.<br>
 
 ## Usage
 
+Every tool works both ways, `sema matrix` is the same as `sema-matrix`.<br>
+Run `sema` to list the tools.<br>
+
 - Send a message
 ```sh
-matrix-notify -s "Title" "message"
+sema matrix -s "Title" "message"
 ```
 
 - Send from stdin
 ```sh
-some-command | matrix-notify -s "Title"
+some-command | sema matrix -s "Title"
 ```
 
 - Send and ping `MENTION`
 ```sh
-matrix-notify -m -s "Title" "message"
+sema matrix -m -s "Title" "message"
 ```
 
 - Show SSH bans and trusted logins
 ```sh
-sudo ssh-guard list
+sudo sema guard list
 ```
 
 - Lift a ban
 ```sh
-sudo ssh-guard unban IP
+sudo sema guard unban IP
 ```
 
-## ssh-guard
+## guard
 
 Every SSH login, password or key, is held before a shell starts until someone answers in Matrix.<br>
 The bot offers ✅ and ❌, just tap one.<br>
@@ -111,10 +114,10 @@ sudoedit /etc/pam.d/sshd
 
 - Add this right after `account include system-remote-login`
 ```
-account   required  pam_exec.so stdout quiet /usr/local/bin/ssh-guard pam
+account   required  pam_exec.so stdout quiet /usr/local/bin/sema-guard pam
 ```
 
-- Disable it by removing that line, and drop `ssh-guard` from `MODULES` to uninstall it.<br>
+- Disable it by removing that line, and drop `guard` from `MODULES` to uninstall it.<br>
   The installer refuses to uninstall it while the PAM line is still there, since that would block every SSH login.
 
 # ☦

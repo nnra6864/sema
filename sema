@@ -1,0 +1,25 @@
+#!/bin/sh
+# sema: `sema <tool> [args]` runs `sema-<tool> [args]`, like git does with git-<command>.
+# Every sema-* command next to this one works both ways, e.g. `sema guard list` = `sema-guard list`.
+here=$(dirname "$(readlink -f "$0")")
+
+tools() {
+    for f in "$here"/sema-*; do
+        [ -x "$f" ] && echo "  ${f##*/sema-}"
+    done
+}
+
+case "${1:-}" in
+    "" | -h | --help | help)
+        echo "Usage: sema <tool> [args]   (same as sema-<tool> [args])"
+        echo
+        echo "Tools:"
+        tools
+        exit 0
+        ;;
+esac
+
+tool=$1
+shift
+[ -x "$here/sema-$tool" ] || { echo "sema: unknown tool '$tool'. Tools:" >&2; tools >&2; exit 2; }
+exec "$here/sema-$tool" "$@"

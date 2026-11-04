@@ -3,4 +3,4 @@ Description=Write SMART disk health metrics for node_exporter
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/smart-textfile
+ExecStart=/usr/local/bin/sema-smart
