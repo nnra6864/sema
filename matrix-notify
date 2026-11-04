@@ -1,0 +1,183 @@
+#!/usr/bin/python3 -I
+"""matrix-notify: post a message to the alerts room on a Matrix homeserver.
+
+    matrix-notify "text"                     message from arguments
+    some-command | matrix-notify -s "Title"  message from stdin, with a bold title
+    matrix-notify -m -s "Disk died" ...      also @mention MENTION (rings the phone)
+    matrix-notify --join                     make the bot join the room (run once, after inviting it)
+
+Takes `-s subject` like `mail`, so ZED can use it as ZED_EMAIL_PROG. With no -s it uses
+$SMARTD_SUBJECT, so smartd can call it directly (`-M exec`).
+
+Settings: /etc/matrix-notify/config (KEY="value" lines). Access token: /etc/matrix-notify/token (root only).
+Standard library only. Also imported as a library by ssh-guard and the Alertmanager receiver.
+"""
+
+import argparse
+import html
+import json
+import os
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONFIG_PATH = os.environ.get("MATRIX_NOTIFY_CONFIG", "/etc/matrix-notify/config")
+MAX_BODY = 6000
+
+
+class MatrixError(Exception):
+    pass
+
+
+def load_config(path=CONFIG_PATH):
+    """Read shell-style KEY="value" lines. Values may be quoted. A # only starts a comment outside quotes."""
+    cfg = {"HOMESERVER": "http://127.0.0.1:8008", "TOKEN_FILE": "/etc/matrix-notify/token", "ROOM": "", "MENTION": ""}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = (part.strip() for part in line.split("=", 1))
+            if value[:1] in ("'", '"'):
+                end = value.find(value[0], 1)
+                value = value[1:end] if end != -1 else value[1:]
+            else:
+                value = value.split()[0] if value else ""
+            cfg[key] = value
+    return cfg
+
+
+def quote(s):
+    return urllib.parse.quote(s, safe="")
+
+
+class Matrix:
+    def __init__(self, cfg):
+        self.base = cfg["HOMESERVER"].rstrip("/") + "/_matrix/client"
+        self.room = cfg["ROOM"]
+        self.mention = cfg.get("MENTION", "")
+        if not self.room:
+            raise MatrixError("ROOM is not set in the config")
+        with open(cfg["TOKEN_FILE"]) as f:
+            self.token = f.read().strip()
+        self._room_id = None
+
+    def api(self, method, path, data=None, timeout=15):
+        """path includes the API version, e.g. /v3/account/whoami"""
+        req = urllib.request.Request(
+            self.base + path,
+            method=method,
+            data=None if data is None else json.dumps(data).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            # Show the server's reason, e.g. {"errcode":"M_FORBIDDEN","error":"..."}
+            raise MatrixError(f"{method} {path} failed ({e.code}): {e.read().decode(errors='replace')}") from None
+        except (urllib.error.URLError, OSError) as e:
+            raise MatrixError(f"can't reach {self.base}: {getattr(e, 'reason', e)}") from None
+
+    def room_id(self):
+        # Sending needs a room ID, so aliases (#alerts:server) are resolved first
+        if self._room_id is None:
+            if self.room.startswith("#"):
+                self._room_id = self.api("GET", "/v3/directory/room/" + quote(self.room))["room_id"]
+            else:
+                self._room_id = self.room
+        return self._room_id
+
+    def whoami(self):
+        return self.api("GET", "/v3/account/whoami")["user_id"]
+
+    def join(self):
+        self.api("POST", "/v3/join/" + quote(self.room), {})
+
+    def send_content(self, content):
+        """Send a raw m.room.message content dict. Returns the event ID."""
+        txn = f"{time.time_ns()}-{os.getpid()}"
+        path = f"/v3/rooms/{quote(self.room_id())}/send/m.room.message/{txn}"
+        return self.api("PUT", path, content)["event_id"]
+
+    def send(self, subject="", body="", mention=False, html_body=None, reply_to=None):
+        """Send a titled message. mention=True pings MENTION. Returns the event ID."""
+        if len(body) > MAX_BODY:
+            body = body[:MAX_BODY] + "\n… (truncated)"
+        title = f"[{socket.gethostname()}]" + (f" {subject}" if subject else "")
+        plain = "\n\n".join(p for p in (title, body) if p)
+        if html_body is None:
+            html_body = f"<b>{html.escape(title)}</b>" + (f"<pre><code>{html.escape(body)}</code></pre>" if body else "")
+        content = {"msgtype": "m.text", "body": plain, "format": "org.matrix.custom.html", "formatted_body": html_body}
+        if mention and self.mention:
+            # Intentional mention: modern clients notify loudly; the pill/text covers older ones
+            content["m.mentions"] = {"user_ids": [self.mention]}
+            content["body"] = f"{self.mention} {plain}"
+            content["formatted_body"] = f'<a href="https://matrix.to/#/{self.mention}">{self.mention}</a> {html_body}'
+        if reply_to:
+            content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+        return self.send_content(content)
+
+    def react(self, event_id, key):
+        """Add a reaction, e.g. to offer ✅/❌ buttons people can just tap."""
+        txn = f"{time.time_ns()}-{os.getpid()}"
+        content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": event_id, "key": key}}
+        self.api("PUT", f"/v3/rooms/{quote(self.room_id())}/send/m.reaction/{txn}", content)
+
+    def reactions(self, event_id):
+        """[(sender, key)] for reactions on event_id."""
+        path = f"/v1/rooms/{quote(self.room_id())}/relations/{quote(event_id)}/m.annotation?limit=50"
+        chunk = self.api("GET", path).get("chunk", [])
+        return [
+            (ev.get("sender"), ev.get("content", {}).get("m.relates_to", {}).get("key", ""))
+            for ev in chunk
+            if ev.get("type") == "m.reaction"
+        ]
+
+
+def urgent(body):
+    """Decide whether a smartd/ZED message should ring the phone."""
+    # smartd only calls us when something is wrong with a disk
+    if "SMARTD_SUBJECT" in os.environ:
+        return True
+    # ZED exports ZEVENT_* to us. Finished scrubs/resilvers are routine unless they found problems;
+    # everything else ZED notifies about (faults, degraded pools, data errors) is urgent.
+    subclass = os.environ.get("ZEVENT_SUBCLASS")
+    if subclass:
+        routine = subclass in ("scrub_finish", "resilver_finish")
+        clean = "No known data errors" in body and "state: ONLINE" in body
+        return not (routine and clean)
+    return False
+
+
+def main():
+    p = argparse.ArgumentParser(description="Post a message to the Matrix alerts room.")
+    p.add_argument("-s", "--subject", default=os.environ.get("SMARTD_SUBJECT", ""))
+    p.add_argument("-m", "--mention", action="store_true", help="@mention MENTION from the config")
+    p.add_argument("--join", action="store_true", help="join the configured room")
+    p.add_argument("text", nargs="*")
+    args = p.parse_args()
+
+    try:
+        matrix = Matrix(load_config())
+        if args.join:
+            matrix.join()
+            print(f"Joined {matrix.room}")
+            return
+
+        if args.text:
+            body = " ".join(args.text)
+        elif not sys.stdin.isatty():
+            body = sys.stdin.read().rstrip("\n")
+        else:
+            body = ""
+        matrix.send(args.subject, body, mention=args.mention or urgent(body))
+    except (MatrixError, OSError) as e:
+        sys.exit(f"matrix-notify: {e}")
+
+
+if __name__ == "__main__":
+    main()

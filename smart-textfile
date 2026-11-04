@@ -1,0 +1,74 @@
+#!/usr/bin/python3 -I
+"""smart-textfile: write SMART disk health as Prometheus metrics for node_exporter's textfile collector.
+
+Runs as root from smart-textfile.timer (smartctl needs root). Writes
+/var/lib/node_exporter/textfile/smart.prom, which the rootless node_exporter reads
+through its /host mount. Disks in standby are skipped, not woken up.
+
+Metrics (labels: device, model, serial):
+  smart_health_passed             1 = drive's own health check passes, 0 = drive predicts failure
+  smart_temperature_celsius
+  smart_reallocated_sectors       ATA attribute 5
+  smart_pending_sectors           ATA attribute 197
+  smart_offline_uncorrectable     ATA attribute 198
+  smart_nvme_media_errors         NVMe only
+  smart_power_on_hours
+  smart_last_run_timestamp_seconds
+"""
+
+import json
+import os
+import subprocess
+import time
+
+OUT_DIR = "/var/lib/node_exporter/textfile"
+OUT = os.path.join(OUT_DIR, "smart.prom")
+ATA_ATTRS = {5: "smart_reallocated_sectors", 197: "smart_pending_sectors", 198: "smart_offline_uncorrectable"}
+
+
+def smartctl(*args):
+    # smartctl's exit code is a bitmask (e.g. bit 3 = "disk failing"), so don't treat non-zero as an error
+    out = subprocess.run(["smartctl", "-j", *args], capture_output=True, text=True, timeout=60).stdout
+    return json.loads(out or "{}")
+
+
+def esc(v):
+    return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+
+def main():
+    lines = []
+    for dev in smartctl("--scan").get("devices", []):
+        name = dev["name"]
+        d = smartctl("-a", "-n", "standby", name)
+        if d.get("smartctl", {}).get("exit_status", 0) & 0b11 and not d.get("smart_status"):
+            continue  # in standby or not readable: skip rather than wake it
+        labels = (f'device="{esc(name)}",model="{esc(d.get("model_name", "unknown"))}",'
+                  f'serial="{esc(d.get("serial_number", "unknown"))}"')
+
+        def metric(key, value):
+            if value is not None:
+                lines.append(f"{key}{{{labels}}} {value}")
+
+        if "smart_status" in d:
+            metric("smart_health_passed", int(bool(d["smart_status"].get("passed"))))
+        metric("smart_temperature_celsius", d.get("temperature", {}).get("current"))
+        metric("smart_power_on_hours", d.get("power_on_time", {}).get("hours"))
+        for attr in d.get("ata_smart_attributes", {}).get("table", []):
+            if attr.get("id") in ATA_ATTRS:
+                metric(ATA_ATTRS[attr["id"]], attr.get("raw", {}).get("value"))
+        nvme = d.get("nvme_smart_health_information_log")
+        if nvme:
+            metric("smart_nvme_media_errors", nvme.get("media_errors"))
+
+    lines.append(f"smart_last_run_timestamp_seconds {int(time.time())}")
+    os.makedirs(OUT_DIR, exist_ok=True)
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, OUT)  # atomic, so node_exporter never reads a half-written file
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run ssh-guard watch every minute (and right after boot, to restore bans)
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

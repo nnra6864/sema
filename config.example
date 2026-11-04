@@ -1,0 +1,8 @@
+# matrix-notify settings. Nothing secret goes here.
+# The bot's access token lives in /etc/matrix-notify/token (root only, mode 600).
+
+# Local tuwunel port, so alerts still go out if angie is down
+HOMESERVER="http://127.0.0.1:8008"
+
+# Room ID (!xxxx:nnstdios.com) or alias (#alerts:nnstdios.com)
+ROOM=""
