@@ -19,18 +19,18 @@ sudo sh install.sh
 
 - Save the bot's access token
 ```sh
-sudo install -m600 /dev/stdin /etc/matrix-notify/token
+sudo install -m600 /dev/stdin /etc/sema/token
 ```
 
 - Set the room
 ```sh
-sudoedit /etc/matrix-notify/config
+sudoedit /etc/sema/config
 ```
 
 | What                        | Where                                                          |
 |-----------------------------|----------------------------------------------------------------|
-| Settings                    | `/etc/matrix-notify/config`                                    |
-| Bot access token            | `/etc/matrix-notify/token` (root only)                         |
+| Settings                    | `/etc/sema/config`                                             |
+| Bot access token            | `/etc/sema/token` (root only)                                  |
 | Commands                    | `/usr/local/bin/{matrix-notify,ssh-guard,smart-textfile}`      |
 | Failed service alerts       | `/etc/systemd/system/service.d/10-matrix-onfailure.conf`       |
 | ZFS alerts                  | appended to `/etc/zfs/zed.d/zed.rc`                            |
@@ -40,7 +40,7 @@ sudoedit /etc/matrix-notify/config
 
 ## Configuration
 
-Everything lives in `/etc/matrix-notify/config`, edit it with `sudoedit`.<br>
+Everything lives in `/etc/sema/config`, edit it with `sudoedit`.<br>
 After changing `MODULES`, run `sudo sh install.sh` again, removed modules are cleanly turned off.<br>
 
 | Setting                 | Default                                            | What                                                      |

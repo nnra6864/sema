@@ -1,12 +1,12 @@
 #!/bin/sh
 # Installs sema. Run as: sudo sh ~/Packages/sema/install.sh
 # Safe to run again: it updates scripts and units, and never overwrites your config or token.
-# Modules are turned on or off to match MODULES in /etc/matrix-notify/config.
+# Modules are turned on or off to match MODULES in /etc/sema/config.
 set -eu
 cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "Run with sudo" >&2; exit 1; }
 
-CONFIG=/etc/matrix-notify/config
+CONFIG=/etc/sema/config
 ALL_MODULES="zed smartd onfailure smart-textfile ssh-guard"
 PAM_LINE='account   required  pam_exec.so stdout quiet /usr/local/bin/ssh-guard pam'
 SMARTD_LINE='DEVICESCAN -a -n standby,q -s (S/../.././02|L/../15/./03) -m <nomailer> -M exec /usr/local/bin/matrix-notify'
@@ -14,7 +14,14 @@ SMARTD_LINE='DEVICESCAN -a -n standby,q -s (S/../.././02|L/../15/./03) -m <nomai
 # --- core: matrix-notify and the config ---------------------------------------------------------
 
 install -Dm755 matrix-notify /usr/local/bin/matrix-notify
-install -d -m700 /etc/matrix-notify
+
+# Migrate from the old location (sema used to keep its config in /etc/matrix-notify)
+if [ -d /etc/matrix-notify ] && [ ! -e /etc/sema ]; then
+    mv /etc/matrix-notify /etc/sema
+    sed -i 's#/etc/matrix-notify/#/etc/sema/#g' /etc/sema/config
+    echo "Moved /etc/matrix-notify to /etc/sema"
+fi
+install -d -m700 /etc/sema
 [ -f "$CONFIG" ] || install -m600 config.example "$CONFIG"
 
 # Add settings that older configs don't have yet (never changes existing values)
@@ -151,7 +158,7 @@ for m in $ALL_MODULES; do
     if want "$m"; then echo "  on   $m"; else echo "  off  $m"; fi
 done
 echo
-[ -s /etc/matrix-notify/token ] || echo "Save the bot token:  sudo install -m600 /dev/stdin /etc/matrix-notify/token   (paste, Enter, Ctrl+D)"
+[ -s /etc/sema/token ] || echo "Save the bot token:  sudo install -m600 /dev/stdin /etc/sema/token   (paste, Enter, Ctrl+D)"
 grep -q '^ROOM=""' "$CONFIG" && echo "Set ROOM:            sudoedit $CONFIG"
 echo "Test sending:        sudo matrix-notify -s Test 'hello'"
 echo "Test urgent ping:    sudo matrix-notify -m -s 'Urgent test' 'this should ping'"

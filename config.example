@@ -1,5 +1,5 @@
 # sema settings. Nothing secret goes here.
-# The bot's access token lives in /etc/matrix-notify/token (root only, mode 600).
+# The bot's access token lives in /etc/sema/token (root only, mode 600).
 # After changing MODULES, run install.sh again to apply it.
 
 # Local tuwunel port, so alerts still go out if angie is down

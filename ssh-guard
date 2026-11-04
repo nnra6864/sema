@@ -20,7 +20,7 @@ bug here can never lock you out. Console logins never go through this (PAM sshd 
     ssh-guard unban IP      lift a ban
     ssh-guard ban IP        ban by hand
 
-Config: /etc/matrix-notify/config (ROOM, MENTION, SSH_GUARD_TIMEOUT=90, SSH_GUARD_TRUST_HOURS=12,
+Config: /etc/sema/config (ROOM, MENTION, SSH_GUARD_TIMEOUT=90, SSH_GUARD_TRUST_HOURS=12,
 SSH_GUARD_BAN_HOURS=-1).
 State: /var/lib/ssh-guard/state.json
 """
