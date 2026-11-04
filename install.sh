@@ -1,32 +1,38 @@
 #!/bin/sh
-# Installs the host side of alerting. Run as: sudo sh ~/Containers/sema/install.sh
+# Installs sema. Run as: sudo sh ~/Packages/sema/install.sh
 # Safe to run again: it updates scripts and units, and never overwrites your config or token.
-#
-# Installs:
-#   matrix-notify     ZED, smartd and failed systemd services → Matrix (works even if the Monitor stack is down)
-#   smart-textfile    SMART metrics for Prometheus (node_exporter textfile collector)
-#   ssh-guard         Matrix approval for SSH logins. Installed but NOT enabled; see the end of this script
-#
-# Metrics-based alerts (disk space, containers, failed units, ...) live in ~/Containers/Monitor
-# (Prometheus + Alertmanager + matrix-receiver).
+# Modules are turned on or off to match MODULES in /etc/matrix-notify/config.
 set -eu
 cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "Run with sudo" >&2; exit 1; }
 
-# Scripts, config, token directory
-install -Dm755 matrix-notify /usr/local/bin/matrix-notify
-install -Dm755 smart-textfile /usr/local/bin/smart-textfile
-install -Dm755 ssh-guard /usr/local/bin/ssh-guard
-install -d -m700 /etc/matrix-notify
-[ -f /etc/matrix-notify/config ] || install -m600 config.example /etc/matrix-notify/config
-grep -q '^MENTION=' /etc/matrix-notify/config || cat >> /etc/matrix-notify/config <<'EOF'
+CONFIG=/etc/matrix-notify/config
+ALL_MODULES="zed smartd onfailure smart-textfile ssh-guard"
+PAM_LINE='account   required  pam_exec.so stdout quiet /usr/local/bin/ssh-guard pam'
+SMARTD_LINE='DEVICESCAN -a -n standby,q -s (S/../.././02|L/../15/./03) -m <nomailer> -M exec /usr/local/bin/matrix-notify'
 
-# Who gets @mentioned on urgent alerts and SSH approvals
-MENTION="@nnra6864:nnstdios.com"
-# SSH approval: seconds to react, and how long an approved user@IP stays trusted
-SSH_GUARD_TIMEOUT=90
-SSH_GUARD_TRUST_HOURS=12
-EOF
+# --- core: matrix-notify and the config ---------------------------------------------------------
+
+install -Dm755 matrix-notify /usr/local/bin/matrix-notify
+install -d -m700 /etc/matrix-notify
+[ -f "$CONFIG" ] || install -m600 config.example "$CONFIG"
+
+# Add settings that older configs don't have yet (never changes existing values)
+add_setting() { # KEY VALUE COMMENT
+    grep -q "^$1=" "$CONFIG" || printf '\n# %s\n%s=%s\n' "$3" "$1" "$2" >> "$CONFIG"
+}
+add_setting MENTION '"@room"' 'Who gets pinged on urgent alerts: @room, a user ID, or "" for nobody'
+add_setting MODULES "\"$ALL_MODULES\"" "Active modules: $ALL_MODULES (run install.sh again after changing)"
+add_setting SSH_GUARD_TIMEOUT 90 'ssh-guard: seconds to answer'
+add_setting SSH_GUARD_TRUST_HOURS 12 'ssh-guard: hours an approved user@IP skips approval, -1 = forever'
+add_setting SSH_GUARD_BAN_HOURS -1 'ssh-guard: hours a denied IP stays banned, -1 = until lifted'
+
+# Read MODULES without executing the config
+MODULES=$(sed -n 's/^MODULES=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' "$CONFIG" | tail -n1)
+for m in $MODULES; do
+    case " $ALL_MODULES " in *" $m "*) ;; *) echo "!! Unknown module '$m' in MODULES, ignoring it" ;; esac
+done
+want() { case " $MODULES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # Retired: matrix-health (replaced by Prometheus + Alertmanager)
 if [ -e /etc/systemd/system/matrix-health.timer ]; then
@@ -35,65 +41,128 @@ if [ -e /etc/systemd/system/matrix-health.timer ]; then
     rm -rf /var/lib/matrix-health
 fi
 
-# systemd: alert on any failed system service
-install -Dm644 systemd/matrix-notify-failure@.service /etc/systemd/system/matrix-notify-failure@.service
-install -Dm644 systemd/10-matrix-onfailure.conf /etc/systemd/system/service.d/10-matrix-onfailure.conf
-install -Dm644 systemd/10-no-onfailure.conf /etc/systemd/system/matrix-notify-failure@.service.d/10-no-onfailure.conf
+# --- zed ------------------------------------------------------------------------------------------
+# ZED sends its "emails" through matrix-notify. The block is appended so it overrides the defaults above it.
 
-# SMART metrics for node_exporter, plus the ssh-guard timer (restores bans at boot, unbans via Matrix)
-install -d -m755 /var/lib/node_exporter/textfile
-for unit in smart-textfile.service smart-textfile.timer ssh-guard-watch.service ssh-guard-watch.timer; do
-    install -Dm644 "systemd/$unit" "/etc/systemd/system/$unit"
-done
-systemctl daemon-reload
-systemctl enable --now smart-textfile.timer ssh-guard-watch.timer
-systemctl start smart-textfile.service
-
-# ZED: send its "emails" through matrix-notify. Appended settings override the ones above them.
-if ! grep -q 'matrix-notify' /etc/zfs/zed.d/zed.rc; then
-    cat >> /etc/zfs/zed.d/zed.rc <<'EOF'
-
-# Matrix alerts through matrix-notify (added by ~/Containers/sema/install.sh)
+ZEDRC=/etc/zfs/zed.d/zed.rc
+zed_remove() {
+    # The current block (between markers) and the block from older sema versions
+    sed -i -e '/^# >>> sema/,/^# <<< sema/d' \
+           -e '/^# Matrix alerts through matrix-notify/,/^ZED_NOTIFY_VERBOSE=1$/d' "$ZEDRC"
+}
+if [ -f "$ZEDRC" ]; then
+    zed_remove
+    if want zed; then
+        cat >> "$ZEDRC" <<'EOF'
+# >>> sema: ZFS alerts through matrix-notify (managed by sema/install.sh)
 ZED_EMAIL_ADDR="matrix"
 ZED_EMAIL_PROG="/usr/local/bin/matrix-notify"
 ZED_EMAIL_OPTS="-s '@SUBJECT@'"
 # Also report successful scrubs and resilvers, not just problems
 ZED_NOTIFY_VERBOSE=1
+# <<< sema
 EOF
+    fi
+    systemctl restart zfs-zed
 fi
-systemctl restart zfs-zed
 
-# smartd: disk health warnings go to matrix-notify instead of root's mailbox.
+# --- smartd ---------------------------------------------------------------------------------------
 # Short self-test daily at 02:00, long self-test on the 15th at 03:00 (away from the monthly scrub).
 # -n standby,q leaves sleeping disks alone.
-SMARTD_LINE='DEVICESCAN -a -n standby,q -s (S/../.././02|L/../15/./03) -m <nomailer> -M exec /usr/local/bin/matrix-notify'
-if ! grep -q 'matrix-notify' /etc/smartd.conf; then
-    if grep -qx 'DEVICESCAN' /etc/smartd.conf; then
-        cp /etc/smartd.conf /etc/smartd.conf.bak
-        # '#' as the sed delimiter: the line itself contains | and /
-        sed -i "s#^DEVICESCAN\$#$SMARTD_LINE#" /etc/smartd.conf
+
+if [ -f /etc/smartd.conf ]; then
+    if want smartd; then
+        if ! grep -q 'matrix-notify' /etc/smartd.conf; then
+            if grep -qx 'DEVICESCAN' /etc/smartd.conf; then
+                cp /etc/smartd.conf /etc/smartd.conf.bak
+                # '#' as the sed delimiter: the line itself contains | and /
+                sed -i "s#^DEVICESCAN\$#$SMARTD_LINE#" /etc/smartd.conf
+            else
+                echo "!! /etc/smartd.conf isn't the default, so it wasn't changed. Add this line yourself:"
+                echo "   $SMARTD_LINE"
+            fi
+        fi
     else
-        echo "!! /etc/smartd.conf isn't the default, so it wasn't changed. Add this line yourself:"
-        echo "   $SMARTD_LINE"
+        sed -i 's#^DEVICESCAN .*matrix-notify.*$#DEVICESCAN#' /etc/smartd.conf
     fi
+    systemctl restart smartd
 fi
-systemctl restart smartd
+
+# --- onfailure ------------------------------------------------------------------------------------
+
+if want onfailure; then
+    install -Dm644 systemd/matrix-notify-failure@.service /etc/systemd/system/matrix-notify-failure@.service
+    install -Dm644 systemd/10-matrix-onfailure.conf /etc/systemd/system/service.d/10-matrix-onfailure.conf
+    install -Dm644 systemd/10-no-onfailure.conf /etc/systemd/system/matrix-notify-failure@.service.d/10-no-onfailure.conf
+else
+    rm -f /etc/systemd/system/service.d/10-matrix-onfailure.conf /etc/systemd/system/matrix-notify-failure@.service
+    rm -rf /etc/systemd/system/matrix-notify-failure@.service.d
+    rmdir /etc/systemd/system/service.d 2>/dev/null || true
+fi
+systemctl daemon-reload
+
+# --- smart-textfile -------------------------------------------------------------------------------
+
+if want smart-textfile; then
+    install -Dm755 smart-textfile /usr/local/bin/smart-textfile
+    install -d -m755 /var/lib/node_exporter/textfile
+    for unit in smart-textfile.service smart-textfile.timer; do
+        install -Dm644 "systemd/$unit" "/etc/systemd/system/$unit"
+    done
+    systemctl daemon-reload
+    systemctl enable --now smart-textfile.timer
+    systemctl start smart-textfile.service
+elif [ -e /etc/systemd/system/smart-textfile.timer ]; then
+    systemctl disable --now smart-textfile.timer || true
+    rm -f /etc/systemd/system/smart-textfile.timer /etc/systemd/system/smart-textfile.service \
+          /usr/local/bin/smart-textfile /var/lib/node_exporter/textfile/smart.prom
+    systemctl daemon-reload
+fi
+
+# --- ssh-guard ------------------------------------------------------------------------------------
+
+PAM_ENABLED=false
+grep -q 'ssh-guard' /etc/pam.d/sshd && PAM_ENABLED=true
+
+if want ssh-guard; then
+    install -Dm755 ssh-guard /usr/local/bin/ssh-guard
+    for unit in ssh-guard-watch.service ssh-guard-watch.timer; do
+        install -Dm644 "systemd/$unit" "/etc/systemd/system/$unit"
+    done
+    systemctl daemon-reload
+    systemctl enable --now ssh-guard-watch.timer
+elif $PAM_ENABLED; then
+    # Removing the script while PAM still calls it would block every SSH login
+    echo "!! ssh-guard is not in MODULES but is still enabled in /etc/pam.d/sshd, so it was left installed."
+    echo "   Remove this line first:  sudoedit /etc/pam.d/sshd"
+    echo "   $PAM_LINE"
+elif [ -e /etc/systemd/system/ssh-guard-watch.timer ]; then
+    systemctl disable --now ssh-guard-watch.timer || true
+    rm -f /etc/systemd/system/ssh-guard-watch.timer /etc/systemd/system/ssh-guard-watch.service /usr/local/bin/ssh-guard
+    nft delete table inet ssh_guard 2>/dev/null || true  # lift all bans
+    systemctl daemon-reload
+fi
+
+# --- summary --------------------------------------------------------------------------------------
 
 echo
-echo "Installed. Checks:"
-[ -s /etc/matrix-notify/token ] || echo "  - Save the bot token:  sudo install -m600 /dev/stdin /etc/matrix-notify/token   (paste, Enter, Ctrl+D)"
-echo "  - Test sending:        sudo matrix-notify -s Test 'hello'"
-echo "  - Test urgent ping:    sudo matrix-notify -m -s 'Urgent test' 'this should ring your phone'"
-echo "  - SMART metrics:       cat /var/lib/node_exporter/textfile/smart.prom"
+echo "Modules:"
+for m in $ALL_MODULES; do
+    if want "$m"; then echo "  on   $m"; else echo "  off  $m"; fi
+done
 echo
-if grep -q 'ssh-guard' /etc/pam.d/sshd; then
-    echo "ssh-guard is ENABLED in /etc/pam.d/sshd."
-else
-    cat <<'EOF'
-ssh-guard is installed but NOT enabled. To enable it:
+[ -s /etc/matrix-notify/token ] || echo "Save the bot token:  sudo install -m600 /dev/stdin /etc/matrix-notify/token   (paste, Enter, Ctrl+D)"
+grep -q '^ROOM=""' "$CONFIG" && echo "Set ROOM:            sudoedit $CONFIG"
+echo "Test sending:        sudo matrix-notify -s Test 'hello'"
+echo "Test urgent ping:    sudo matrix-notify -m -s 'Urgent test' 'this should ping'"
+
+if want ssh-guard && ! $PAM_ENABLED; then
+    cat <<EOF
+
+ssh-guard is installed but not enabled. To enable it:
   1. Keep a root shell open (sudo -i) in case something goes wrong.
   2. sudoedit /etc/pam.d/sshd   and add this line right after "account include system-remote-login":
-       account   required  pam_exec.so stdout quiet /usr/local/bin/ssh-guard pam
+       $PAM_LINE
   3. From another device: ssh in, and approve the login in Matrix with ✅.
   To disable: remove that line. Console logins never go through it.
 EOF

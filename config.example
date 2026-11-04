@@ -1,8 +1,28 @@
-# matrix-notify settings. Nothing secret goes here.
+# sema settings. Nothing secret goes here.
 # The bot's access token lives in /etc/matrix-notify/token (root only, mode 600).
+# After changing MODULES, run install.sh again to apply it.
 
 # Local tuwunel port, so alerts still go out if angie is down
 HOMESERVER="http://127.0.0.1:8008"
 
 # Room ID (!xxxx:nnstdios.com) or alias (#alerts:nnstdios.com)
 ROOM=""
+
+# Who gets pinged on urgent alerts: @room (everyone in the room), a user ID (@you:server), or "" for nobody.
+# @room needs the bot to have the power level for room pings (50 by default).
+MENTION="@room"
+
+# Which modules are active, space-separated. Remove one and run install.sh again to turn it off.
+#   zed             ZFS events: faults, degraded pools, data errors, scrub results
+#   smartd          drive failure warnings and scheduled self-tests
+#   onfailure       a message whenever any system service fails
+#   smart-textfile  SMART metrics for Prometheus (node_exporter textfile collector)
+#   ssh-guard       Matrix approval for SSH logins (still needs the PAM line, see README)
+MODULES="zed smartd onfailure smart-textfile ssh-guard"
+
+# ssh-guard: seconds to answer (sshd itself gives up after LoginGraceTime, 2 min by default)
+SSH_GUARD_TIMEOUT=90
+# ssh-guard: hours an approved user@IP skips approval, -1 = forever
+SSH_GUARD_TRUST_HOURS=12
+# ssh-guard: hours a denied IP stays banned, -1 = until lifted
+SSH_GUARD_BAN_HOURS=-1

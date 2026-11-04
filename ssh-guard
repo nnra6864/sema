@@ -4,13 +4,13 @@
 When someone logs in over SSH (password or key), the login is held before any shell starts. The bot
 posts in the alerts room and @mentions MENTION. Any room member reacts:
 
-  ✅ / 👍  → login continues. user@IP is trusted for SSH_GUARD_TRUST_HOURS, so scp/rsync/reconnects
-             don't ask again.
+  ✅ / 👍  → login continues. user@IP is trusted for SSH_GUARD_TRUST_HOURS (-1 = forever), so
+             scp/rsync/reconnects don't ask again.
   ❌ / 👎  → login refused, IP banned (all traffic, via nftables).
   no reaction within SSH_GUARD_TIMEOUT seconds → same as ❌.
 
-Bans last until lifted: react ✅ on the ban message in Matrix, or run `ssh-guard unban IP` on the
-machine. If Matrix is unreachable, the login is ALLOWED (fail-open, so you can still get in to fix
+Bans last SSH_GUARD_BAN_HOURS (-1 = until lifted, the default). Lift one early by tapping ✅ on the
+ban message in Matrix, or with `ssh-guard unban IP` on the machine. If Matrix is unreachable, the login is ALLOWED (fail-open, so you can still get in to fix
 tuwunel), and a notice is posted once Matrix is back. Any unexpected error also fails open, so a
 bug here can never lock you out. Console logins never go through this (PAM sshd stack only).
 
@@ -20,7 +20,8 @@ bug here can never lock you out. Console logins never go through this (PAM sshd 
     ssh-guard unban IP      lift a ban
     ssh-guard ban IP        ban by hand
 
-Config: /etc/matrix-notify/config (ROOM, MENTION, SSH_GUARD_TIMEOUT=90, SSH_GUARD_TRUST_HOURS=12).
+Config: /etc/matrix-notify/config (ROOM, MENTION, SSH_GUARD_TIMEOUT=90, SSH_GUARD_TRUST_HOURS=12,
+SSH_GUARD_BAN_HOURS=-1).
 State: /var/lib/ssh-guard/state.json
 """
 
@@ -52,6 +53,26 @@ def load_notify():
 
 
 mn = load_notify()
+
+
+FOREVER = -1
+
+
+def expiry(hours):
+    """Timestamp `hours` from now, or FOREVER for negative hours."""
+    return FOREVER if hours < 0 else time.time() + hours * 3600
+
+
+def active(until):
+    return until == FOREVER or until > time.time()
+
+
+def for_how_long(hours):
+    return "forever" if hours < 0 else f"for {hours:g}h"
+
+
+def until_text(until):
+    return "forever" if until == FOREVER else "until " + time.strftime("%F %T", time.localtime(until))
 
 
 def emoji(key):
@@ -169,13 +190,14 @@ def cmd_pam():
     mx, cfg = matrix()
     timeout = int(cfg.get("SSH_GUARD_TIMEOUT", 90))
     trust_hours = float(cfg.get("SSH_GUARD_TRUST_HOURS", 12))
+    ban_hours = float(cfg.get("SSH_GUARD_BAN_HOURS", -1))
     who = f"{user}@{ip}"
     name = device_name(ip)
     where = f"{ip} ({name})" if name else ip
 
     with state() as st:
-        trusted_until = st["trusted"].get(who, 0)
-    if trusted_until > time.time():
+        trusted = who in st["trusted"] and active(st["trusted"][who])
+    if trusted:
         try:
             mx.send("SSH login", f"{user} from {where} (trusted, approved earlier)")
         except mn.MatrixError:
@@ -212,26 +234,26 @@ def cmd_pam():
 
     if verdict == "allow":
         with state() as st:
-            st["trusted"][who] = time.time() + trust_hours * 3600
-        mx.send("", f"✅ Approved by {by}. {user}@{ip} trusted for {trust_hours:g}h.", reply_to=event)
+            st["trusted"][who] = expiry(trust_hours)
+        mx.send("", f"✅ Approved by {by}. {user}@{ip} trusted {for_how_long(trust_hours)}.", reply_to=event)
         say("ssh-guard: approved.")
         return 0
 
     reason = f"denied by {by}" if verdict == "deny" else f"no approval within {timeout}s"
     say("ssh-guard: login denied.")
     try:
-        ban(mx, ip, f"SSH login as {user} from {where}: {reason}", reply_to=event)
+        ban(mx, ip, f"SSH login as {user} from {where}: {reason}", ban_hours, reply_to=event)
     except Exception as e:  # noqa: BLE001 - a failed ban must still deny the login
         print(f"ssh-guard: ban failed: {e}", file=sys.stderr)
     return 1
 
 
-def ban(mx, ip, reason, reply_to=None):
+def ban(mx, ip, reason, hours, reply_to=None):
     with state() as st:
-        st["bans"][ip] = {"since": time.time(), "reason": reason, "event": None}
+        st["bans"][ip] = {"since": time.time(), "until": expiry(hours), "reason": reason, "event": None}
         sync_nft(st["bans"])
     try:
-        event = mx.send("⛔ IP banned", f"{ip}\n{reason}\n\nTap ✅ to unban "
+        event = mx.send("⛔ IP banned", f"{ip} banned {for_how_long(hours)}\n{reason}\n\nTap ✅ to unban "
                         f"(or run `sudo ssh-guard unban {ip}` on the machine).", mention=True, reply_to=reply_to)
         mx.react(event, "✅")
         with state() as st:
@@ -254,7 +276,11 @@ def unban(ip):
 def cmd_watch():
     with state() as st:
         sync_nft(st["bans"])  # restores bans after a reboot
-        st["trusted"] = {k: v for k, v in st["trusted"].items() if v > time.time()}
+        st["trusted"] = {k: v for k, v in st["trusted"].items() if active(v)}
+        expired = [ip for ip, info in st["bans"].items() if not active(info.get("until", FOREVER))]
+        for ip in expired:
+            del st["bans"][ip]
+        sync_nft(st["bans"])
         bans = dict(st["bans"])
         notices = list(st["notices"])
 
@@ -264,6 +290,9 @@ def cmd_watch():
     except mn.MatrixError as e:
         print(f"ssh-guard: Matrix unreachable, will retry: {e}", file=sys.stderr)
         return 0  # bans are already enforced above; notices and unbans wait for Matrix
+
+    for ip in expired:
+        mx.send("", f"🔓 Ban on {ip} expired.")
 
     for text in notices:
         mx.send("⚠️ SSH guard notice", text, mention=True)
@@ -283,15 +312,14 @@ def cmd_watch():
 
 def cmd_list():
     with state() as st:
-        now = time.time()
         print("Bans:" if st["bans"] else "No bans.")
         for ip, info in st["bans"].items():
-            print(f"  {ip}  since {time.strftime('%F %T', time.localtime(info['since']))}  {info['reason']}")
-        trusted = {k: v for k, v in st["trusted"].items() if v > now}
+            print(f"  {ip}  {until_text(info.get('until', FOREVER))}  {info['reason']}")
+        trusted = {k: v for k, v in st["trusted"].items() if active(v)}
         if trusted:
             print("Trusted:")
             for who, until in trusted.items():
-                print(f"  {who}  until {time.strftime('%F %T', time.localtime(until))}")
+                print(f"  {who}  {until_text(until)}")
     return 0
 
 
@@ -323,8 +351,8 @@ def main():
         if not can_ban(args[1]):
             print(f"Refusing to ban {args[1]} (invalid, loopback or this machine).")
             return 1
-        mx, _ = matrix()
-        ban(mx, args[1], "banned by hand from the console")
+        mx, cfg = matrix()
+        ban(mx, args[1], "banned by hand from the console", float(cfg.get("SSH_GUARD_BAN_HOURS", -1)))
         print(f"Banned {args[1]}.")
         return 0
     print(__doc__)

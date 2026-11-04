@@ -34,7 +34,7 @@ class MatrixError(Exception):
 
 def load_config(path=CONFIG_PATH):
     """Read shell-style KEY="value" lines. Values may be quoted. A # only starts a comment outside quotes."""
-    cfg = {"HOMESERVER": "http://127.0.0.1:8008", "TOKEN_FILE": "/etc/matrix-notify/token", "ROOM": "", "MENTION": ""}
+    cfg = {"HOMESERVER": "http://127.0.0.1:8008", "TOKEN_FILE": "/etc/matrix-notify/token", "ROOM": "", "MENTION": "@room"}
     with open(path) as f:
         for line in f:
             line = line.strip()
@@ -58,7 +58,7 @@ class Matrix:
     def __init__(self, cfg):
         self.base = cfg["HOMESERVER"].rstrip("/") + "/_matrix/client"
         self.room = cfg["ROOM"]
-        self.mention = cfg.get("MENTION", "")
+        self.mention = cfg.get("MENTION", "@room")
         if not self.room:
             raise MatrixError("ROOM is not set in the config")
         with open(cfg["TOKEN_FILE"]) as f:
@@ -112,8 +112,13 @@ class Matrix:
         if html_body is None:
             html_body = f"<b>{html.escape(title)}</b>" + (f"<pre><code>{html.escape(body)}</code></pre>" if body else "")
         content = {"msgtype": "m.text", "body": plain, "format": "org.matrix.custom.html", "formatted_body": html_body}
-        if mention and self.mention:
-            # Intentional mention: modern clients notify loudly; the pill/text covers older ones
+        if mention and self.mention == "@room":
+            # Room mention: pings everyone in the room (the bot needs the power level for it, 50 by default)
+            content["m.mentions"] = {"room": True}
+            content["body"] = f"@room {plain}"
+            content["formatted_body"] = f"@room {html_body}"
+        elif mention and self.mention:
+            # User mention: modern clients notify loudly; the pill/text covers older ones
             content["m.mentions"] = {"user_ids": [self.mention]}
             content["body"] = f"{self.mention} {plain}"
             content["formatted_body"] = f'<a href="https://matrix.to/#/{self.mention}">{self.mention}</a> {html_body}'
