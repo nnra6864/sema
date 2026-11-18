@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "Run with sudo" >&2; exit 1; }
 
 CONFIG=/etc/sema/config
-ALL_MODULES="zed smartd onfailure smart guard"
+ALL_MODULES="zed smartd onfailure smart guard scan"
+DEFAULT_MODULES="zed smartd onfailure smart guard"
 BIN=/usr/local/bin
 UNITS=/etc/systemd/system
 PAM_LINE="account   required  pam_exec.so stdout quiet $BIN/sema-guard pam"
@@ -69,10 +70,11 @@ add_setting() { # KEY VALUE COMMENT
     grep -q "^$1=" "$CONFIG" || printf '\n# %s\n%s=%s\n' "$3" "$1" "$2" >> "$CONFIG"
 }
 add_setting MENTION '"@room"' 'Who gets pinged on urgent alerts: @room, a user ID, or "" for nobody'
-add_setting MODULES "\"$ALL_MODULES\"" "Active modules: $ALL_MODULES (run install.sh again after changing)"
+add_setting MODULES "\"$DEFAULT_MODULES\"" "Active modules: $ALL_MODULES (run install.sh again after changing)"
 add_setting GUARD_TIMEOUT 90 'guard: seconds to answer'
 add_setting GUARD_TRUST_HOURS 12 'guard: hours an approved user@IP skips approval, -1 = forever'
 add_setting GUARD_BAN_HOURS -1 'guard: hours a denied IP stays banned, -1 = until lifted'
+add_setting SCAN_USER '""' 'scan: user whose ~/.local/bin/phylax runs the weekly sweep (needs linger)'
 
 # Read MODULES without executing the config
 MODULES=$(sed -n 's/^MODULES=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' "$CONFIG" | tail -n1)
@@ -177,6 +179,28 @@ elif [ -e "$UNITS/sema-guard-watch.timer" ]; then
     systemctl disable --now sema-guard-watch.timer || true
     rm -f "$UNITS/sema-guard-watch.timer" "$UNITS/sema-guard-watch.service" "$BIN/sema-guard"
     nft delete table inet sema_guard 2>/dev/null || true  # lift all bans
+    systemctl daemon-reload
+fi
+
+# --- scan -----------------------------------------------------------------------------------------
+# Weekly phylax sweep. phylax itself is installed per user (~/Packages/phylax/install.sh).
+
+if want scan; then
+    install -Dm755 sema-scan "$BIN/sema-scan"
+    for unit in sema-scan.service sema-scan.timer; do
+        install -Dm644 "systemd/$unit" "$UNITS/$unit"
+    done
+    systemctl daemon-reload
+    systemctl enable --now sema-scan.timer
+    SCAN_USER=$(sed -n 's/^SCAN_USER=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' "$CONFIG" | tail -n1)
+    if [ -z "$SCAN_USER" ]; then
+        echo "!! scan: set SCAN_USER in $CONFIG"
+    elif [ ! -x "$(getent passwd "$SCAN_USER" | cut -d: -f6)/.local/bin/phylax" ]; then
+        echo "!! scan: phylax isn't installed for $SCAN_USER. As $SCAN_USER run: sh ~/Packages/phylax/install.sh"
+    fi
+elif [ -e "$UNITS/sema-scan.timer" ]; then
+    systemctl disable --now sema-scan.timer || true
+    rm -f "$UNITS/sema-scan.timer" "$UNITS/sema-scan.service" "$BIN/sema-scan"
     systemctl daemon-reload
 fi
 

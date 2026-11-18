@@ -1,0 +1,81 @@
+#!/usr/bin/python3 -I
+"""sema-scan: run the weekly phylax vulnerability sweep and post its report
+
+Runs ~/.local/bin/phylax as SCAN_USER (never as root: it needs that user's rootless podman and
+claude login, and the token here must stay out of its reach), then sends the report to the room.
+Pings MENTION only when phylax exits 3, meaning there is something to act on.
+
+Config: /etc/sema/config (SCAN_USER)   Report history: ~SCAN_USER/.local/state/phylax/
+"""
+
+import argparse
+import os
+import pwd
+import subprocess
+import sys
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+NOTIFY_PATH = os.environ.get("SEMA_MATRIX", "/usr/local/bin/sema-matrix")
+ACT_ON = 3  # phylax: 0 all clear, 3 something to act on, anything else failed
+
+
+def load_notify():
+    sys.dont_write_bytecode = True  # don't leave __pycache__ in /usr/local/bin
+    spec = spec_from_loader("sema_matrix", SourceFileLoader("sema_matrix", NOTIFY_PATH))
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+mn = load_notify()
+
+
+def run_phylax(user, extra):
+    pw = pwd.getpwnam(user)
+    env = {
+        "HOME": pw.pw_dir, "USER": user, "LOGNAME": user, "LANG": "C.UTF-8",
+        "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}",  # rootless podman socket lives here (needs linger)
+        "PATH": f"{pw.pw_dir}/.local/bin:/usr/local/bin:/usr/bin",
+    }
+    cmd = ["runuser", "-u", user, "--", "env", "-i", *(f"{k}={v}" for k, v in env.items()),
+           f"{pw.pw_dir}/.local/bin/phylax", *extra]
+    # stderr (progress) goes straight to the journal, stdout is the report
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, timeout=4 * 3600)
+    return p.returncode, p.stdout.strip()
+
+
+def main():
+    prog = os.environ.get("SEMA_PROG", "sema-scan")
+    summary, details = __doc__.split("\n", 1)
+    p = argparse.ArgumentParser(prog=prog, description=summary.split(": ", 1)[1].capitalize() + ".",
+                                epilog=details.strip(), formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--print", action="store_true", help="print the report instead of sending it")
+    p.add_argument("args", nargs="*", help="passed to phylax, e.g. -- --skip-images")
+    args = p.parse_args()
+
+    if os.geteuid() != 0:
+        sys.exit(f"{prog}: run as root (sudo {prog}), it reads the bot token and switches to SCAN_USER")
+    try:
+        cfg = mn.load_config()
+        user = cfg.get("SCAN_USER", "")
+        if not user:
+            sys.exit(f"{prog}: SCAN_USER is not set in {mn.CONFIG_PATH}")
+        rc, report = run_phylax(user, args.args)
+        if not report:
+            report = f"phylax exited {rc} with no report, see: journalctl -u sema-scan"
+        title, _, body = report.partition("\n")
+        title = title.lstrip("# ").strip() or "phylax"
+        if rc not in (0, ACT_ON):
+            title = f"phylax failed (exit {rc})"
+            body = report
+        if args.print:
+            print(f"{title}\n\n{body.strip()}\n\n(would ping: {rc == ACT_ON})")
+            return
+        mn.Matrix(cfg).send(title, body.strip(), mention=rc == ACT_ON)
+    except (mn.MatrixError, OSError, KeyError, subprocess.SubprocessError) as e:
+        sys.exit(f"{prog}: {e}")
+
+
+if __name__ == "__main__":
+    main()

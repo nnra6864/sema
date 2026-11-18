@@ -18,6 +18,7 @@ MENTION="@room"
 #   onfailure       a message whenever any system service fails
 #   smart           SMART metrics for Prometheus (sema-smart, node_exporter textfile collector)
 #   guard           Matrix approval for SSH logins (sema-guard, still needs the PAM line, see README)
+#   scan            weekly phylax vulnerability sweep, pings only when something needs action (sema-scan)
 MODULES="zed smartd onfailure smart guard"
 
 # sema-guard: seconds to answer (sshd itself gives up after LoginGraceTime, 2 min by default)
@@ -26,3 +27,6 @@ GUARD_TIMEOUT=90
 GUARD_TRUST_HOURS=12
 # sema-guard: hours a denied IP stays banned, -1 = until lifted
 GUARD_BAN_HOURS=-1
+
+# sema-scan: the user whose ~/.local/bin/phylax runs (it needs their rootless podman and claude login)
+SCAN_USER=""

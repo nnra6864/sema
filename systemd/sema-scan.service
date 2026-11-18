@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly phylax vulnerability sweep, report to Matrix
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sema-scan
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=4h
