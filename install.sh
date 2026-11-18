@@ -75,6 +75,7 @@ add_setting GUARD_TIMEOUT 90 'guard: seconds to answer'
 add_setting GUARD_TRUST_HOURS 12 'guard: hours an approved user@IP skips approval, -1 = forever'
 add_setting GUARD_BAN_HOURS -1 'guard: hours a denied IP stays banned, -1 = until lifted'
 add_setting SCAN_USER '""' 'scan: user whose ~/.local/bin/phylax runs the weekly sweep (needs linger)'
+add_setting SCAN_SCHEDULE '"Sun 04:00"' 'scan: when to sweep, a systemd OnCalendar value ("daily", "Mon,Thu 04:00", ...)'
 
 # Read MODULES without executing the config
 MODULES=$(sed -n 's/^MODULES=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' "$CONFIG" | tail -n1)
@@ -190,8 +191,13 @@ if want scan; then
     for unit in sema-scan.service sema-scan.timer; do
         install -Dm644 "systemd/$unit" "$UNITS/$unit"
     done
+    SCAN_SCHEDULE=$(sed -n 's/^SCAN_SCHEDULE=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' "$CONFIG" | tail -n1)
+    install -d "$UNITS/sema-scan.timer.d"
+    printf '[Timer]\nOnCalendar=\nOnCalendar=%s\n' "${SCAN_SCHEDULE:-Sun 04:00}" > "$UNITS/sema-scan.timer.d/10-schedule.conf"
+    systemd-analyze calendar "${SCAN_SCHEDULE:-Sun 04:00}" >/dev/null 2>&1 || echo "!! scan: SCAN_SCHEDULE '$SCAN_SCHEDULE' isn't a valid OnCalendar value"
     systemctl daemon-reload
     systemctl enable --now sema-scan.timer
+    systemctl restart sema-scan.timer  # pick up a changed schedule
     SCAN_USER=$(sed -n 's/^SCAN_USER=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' "$CONFIG" | tail -n1)
     if [ -z "$SCAN_USER" ]; then
         echo "!! scan: set SCAN_USER in $CONFIG"
@@ -201,6 +207,7 @@ if want scan; then
 elif [ -e "$UNITS/sema-scan.timer" ]; then
     systemctl disable --now sema-scan.timer || true
     rm -f "$UNITS/sema-scan.timer" "$UNITS/sema-scan.service" "$BIN/sema-scan"
+    rm -rf "$UNITS/sema-scan.timer.d"
     systemctl daemon-reload
 fi
 

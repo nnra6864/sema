@@ -53,6 +53,7 @@ After changing `MODULES`, run `sudo sh install.sh` again, removed modules are cl
 | `GUARD_TRUST_HOURS` | `12`                                               | Hours an approved user and IP skip approval, `-1` forever |
 | `GUARD_BAN_HOURS`   | `-1`                                               | Hours a denied IP stays banned, `-1` until lifted         |
 | `SCAN_USER`         |                                                    | User whose `~/.local/bin/phylax` the `scan` module runs   |
+| `SCAN_SCHEDULE`     | `Sun 04:00`                                        | When `scan` runs, a systemd `OnCalendar` value            |
 
 `@room` needs the bot to have the power level for room pings, which is 50 (Moderator) by default.
 
@@ -65,7 +66,7 @@ After changing `MODULES`, run `sudo sh install.sh` again, removed modules are cl
 | `onfailure`      | Any system service fails                                              | No                        |
 | `smart`          | Drive health numbers for Prometheus (`sema-smart`)                    | Sends nothing itself      |
 | `guard`          | SSH login approval and IP bans (`sema-guard`)                         | Always                    |
-| `scan`           | Weekly vulnerability sweep by [phylax](../phylax), Sun 04:00 (`sema-scan`) | Only if something needs action |
+| `scan`           | Vulnerability sweep by [phylax](../phylax), weekly by default (`sema-scan`) | Only if something needs action |
 
 Slow problems like disks filling up are handled by Prometheus and Alertmanager in a separate Monitor stack, which reuse `sema-matrix` through `matrix-receiver`.<br>
 

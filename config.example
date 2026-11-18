@@ -30,3 +30,6 @@ GUARD_BAN_HOURS=-1
 
 # sema-scan: the user whose ~/.local/bin/phylax runs (it needs their rootless podman and claude login)
 SCAN_USER=""
+# sema-scan: when to sweep, any systemd OnCalendar value: "Sun 04:00", "daily", "Mon,Thu 04:00", "*-*-01 04:00"
+# Check one with: systemd-analyze calendar "Mon,Thu 04:00"
+SCAN_SCHEDULE="Sun 04:00"
