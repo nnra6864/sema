@@ -3,8 +3,7 @@
 sema (σῆμα) - signal
 
 > [!WARNING]
-> This was made with Claude Opus 5.5.<br>
-> It's made for personal use only, so don't expect any kind of support.
+> This is made for personal use only, so don't expect any kind of support.
 
 Host-side alerts to a Matrix room, for the things that must never be missed.<br>
 ZFS faults, dying drives, failed services and SSH logins go straight to Matrix, no containers involved.<br>
